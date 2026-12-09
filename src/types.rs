@@ -1,0 +1,106 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    Images,
+    Video,
+    Audio,
+    Documents,
+    Archives,
+    Other,
+}
+
+impl Category {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Images => "images",
+            Category::Video => "video",
+            Category::Audio => "audio",
+            Category::Documents => "documents",
+            Category::Archives => "archives",
+            Category::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Images => "Images",
+            Category::Video => "Video",
+            Category::Audio => "Audio",
+            Category::Documents => "Docs",
+            Category::Archives => "Archives",
+            Category::Other => "Other",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LootItem {
+    pub path: PathBuf,
+    pub original_path: PathBuf,
+    pub kept_path: Option<PathBuf>,
+    pub name: String,
+    pub url: String,
+    pub host: String,
+    pub category: Category,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub sha256: String,
+    pub archive_peek: Option<String>,
+    pub thumb_path: Option<PathBuf>,
+    pub risky_flags: Vec<String>,
+}
+
+impl LootItem {
+    pub fn active_path(&self) -> &PathBuf {
+        self.kept_path.as_ref().unwrap_or(&self.path)
+    }
+
+    pub fn is_kept(&self) -> bool {
+        self.kept_path.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractConfig {
+    pub min_bytes: u64,
+    pub max_bytes_mb: u64,
+    pub min_image_dim: u32,
+    pub max_aspect_ratio: f32,
+    pub skip_web_junk: bool,
+    pub quarantine_risky: bool,
+    pub ffmpeg_thumbs: bool,
+}
+
+impl Default for ExtractConfig {
+    fn default() -> Self {
+        Self {
+            min_bytes: 2048,
+            max_bytes_mb: 512,
+            min_image_dim: 96,
+            max_aspect_ratio: 6.0,
+            skip_web_junk: true,
+            quarantine_risky: false,
+            ffmpeg_thumbs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtractStats {
+    pub records: u64,
+    pub saved: u64,
+    pub quarantined: u64,
+    pub dupes: u64,
+    pub skipped: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExtractEvent {
+    Item(LootItem),
+    Progress(ExtractStats),
+    Finished(ExtractStats),
+    Error(String),
+}
