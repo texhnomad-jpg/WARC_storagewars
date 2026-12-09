@@ -2,7 +2,7 @@
 
 A fast, safe, all-in-one Rust desktop app for playing **Storage Wars** with `archive.org` `.warc` / `.warc.gz` files.
 
-Combines the defensive extraction of `safewarc2.py` with an upgraded GPU-accelerated conveyor-belt & grid triage UI (`belt.py`), plus live streaming extraction, undoable Recycle Bin, audio/video/archive previews, and FFmpeg video thumbnails.
+Combines defensive extraction of WARC files with an upgraded GPU-accelerated conveyor-belt & grid triage UI, plus live streaming extraction, undoable Recycle Bin, audio/video/archive previews, and FFmpeg video thumbnails.
 
 ## Build & Run
 
