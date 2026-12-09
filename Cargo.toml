@@ -5,7 +5,7 @@ edition = "2021"
 description = "Fast, safe Archive.org WARC goodies extractor & conveyor-belt / grid triage UI"
 
 [dependencies]
-eframe = "0.29"
+eframe = "0.31"
 egui = "0.29"
 rfd = "0.15"
 flate2 = "1.0"
