@@ -3,8 +3,13 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+    tags:
+      - 'v*'
   pull_request:
     branches: [ "main" ]
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +25,7 @@ jobs:
         run: cargo build --release
 
       - name: Create GitHub Release & Upload .exe
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/WARCwars.exe
+          files: target/release/storagewars-rs.exe
