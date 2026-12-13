@@ -1,4 +1,5 @@
 mod app;
+mod config;
 mod media;
 mod types;
 mod warc;
@@ -25,8 +26,9 @@ fn main() -> eframe::Result<()> {
         "storagewars-rs",
         native_options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(StorageWarsApp::new(initial_path)))
+            let app = StorageWarsApp::new(initial_path);
+            let _ = cc;
+            Ok(Box::new(app))
         }),
     )
 }

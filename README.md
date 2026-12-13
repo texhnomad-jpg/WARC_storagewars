@@ -32,9 +32,13 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
   - **FFmpeg video thumbnails**: generates `_thumbs/*.jpg` frames when `ffmpeg` is on `PATH`.
 - **Comfy Triage UI** (`src/app.rs` + `src/media.rs`):
   - **Live results**: start browsing images while the WARC is still extracting.
-  - **Layouts**: `1` Belt (5 slots), `2` 3×3 Grid, `3` 5×5 Grid, `G` cycle.
-  - **Page Nuke**: press `Enter` in 3×3 or 5×5 grid mode to keep marked items and send the rest of the page to the undo buffer.
-  - **32-step Undo (`Z` / `Left`)**: trashed items sit in a deferred buffer before hitting `trash::delete` (Recycle Bin), so accidental skips can be rescued immediately.
-  - **Safe Mode**: toggle `Safe Mode (no trash)` to browse without deleting anything.
-  - **Lightbox Zoom (`Right-click` or `F`)**: full-screen inspection with animated GIF playback, original URL, host, and dimensions.
+  - **Layouts & smooth belt animation**: `1` Belt (5 slots), `2` 3×3 Grid, `3` 5×5 Grid, `G` cycle.
+  - **One-handed arrow triage**: `Right` steps forward, `Down` keeps/flags the focused image, `Left` undoes, `+`/`-` adjusts belt speed.
+  - **Hotkeys tab (`⌨ Hotkeys`)**: lists every shortcut and lets you rebind any key (saved in `storagewars_config.json`).
+  - **Conveyor SFX (`🔊 Sounds`)**: load custom `.wav`/`.ogg`/`.mp3`/`.flac` files or folders (or drop `conveyor*` files next to the exe); plays on a separate overlapping `rodio` sink pool so rapid steps and Audio-tab music layer cleanly.
+  - **Pitch Black dark mode**: low-glare OLED/night palette by default (toggle `🌙 Pitch Black` / `🌑 Dark` / `☀ Light`).
+  - **Page Nuke (`Enter`)**: in 3×3 or 5×5 grid mode, keeps marked items and sends the rest of the page to the undo buffer.
+  - **32-step Undo + Instant `Send to Trash` button**: trashed items sit in a deferred buffer before hitting the Recycle Bin (`Z` / `Left` rescues them), or click **`🗑 Send to Trash (N)`** in the top bar anytime to flush progress immediately.
+  - **Safe Mode**: toggle `Safe Mode` to browse without trashing anything.
+  - **Centered Lightbox Zoom (`Right-click` or `F`)**: full-screen centered overlay with animated GIF playback, original URL copy, Wayback Machine link, host, and dimensions.
   - **Other Goodies Tabs**: `Video` (thumbnails + `ffplay` launch), `Audio` (built-in `rodio` player), `Docs`, and `Archives` (with zip contents peek).

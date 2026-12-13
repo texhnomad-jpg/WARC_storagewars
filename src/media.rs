@@ -1,15 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, ImageReader, Limits};
+use rand::Rng;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+
+const AUDIO_EXTS: &[&str] = &["wav", "ogg", "mp3", "flac"];
 
 pub struct DecodedFrames {
     pub path: PathBuf,
@@ -78,8 +83,7 @@ impl ImageCache {
                     },
                 );
             }
-            // Cap cache sizes to keep VRAM tidy
-            if self.thumbs.len() > 200 {
+            if self.thumbs.len() > 220 {
                 let drop_keys: Vec<PathBuf> = self.thumbs.keys().take(60).cloned().collect();
                 for k in drop_keys {
                     self.thumbs.remove(&k);
@@ -136,7 +140,6 @@ fn decode_image_safe(
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // Animated GIFs (up to 48 frames so memory stays bounded)
     if ext == "gif" && animate_gif {
         if let Ok(file) = File::open(path) {
             if let Ok(dec) = GifDecoder::new(BufReader::new(file)) {
@@ -171,7 +174,6 @@ fn decode_image_safe(
         }
     }
 
-    // Standard static image with decompression bomb limits
     let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return (Vec::new(), None),
@@ -183,7 +185,7 @@ fn decode_image_safe(
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024); // 256 MB cap
+    limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
 
     let img = match reader.decode() {
@@ -207,11 +209,21 @@ fn decode_image_safe(
     )
 }
 
+#[derive(Clone)]
+pub struct SfxClip {
+    pub name: String,
+    pub path: PathBuf,
+    bytes: Arc<Vec<u8>>,
+}
+
 pub struct AudioPlayer {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
-    sink: Option<Sink>,
+    music_sink: Option<Sink>,
     pub current_path: Option<PathBuf>,
+    sfx_sinks: Vec<Sink>,
+    pub sfx_clips: Vec<SfxClip>,
+    last_sfx_idx: Option<usize>,
 }
 
 impl AudioPlayer {
@@ -220,14 +232,20 @@ impl AudioPlayer {
             Ok((stream, handle)) => Self {
                 _stream: Some(stream),
                 handle: Some(handle),
-                sink: None,
+                music_sink: None,
                 current_path: None,
+                sfx_sinks: Vec::new(),
+                sfx_clips: Vec::new(),
+                last_sfx_idx: None,
             },
             Err(_) => Self {
                 _stream: None,
                 handle: None,
-                sink: None,
+                music_sink: None,
                 current_path: None,
+                sfx_sinks: Vec::new(),
+                sfx_clips: Vec::new(),
+                last_sfx_idx: None,
             },
         }
     }
@@ -242,23 +260,183 @@ impl AudioPlayer {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let source = Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
         sink.append(source);
-        self.sink = Some(sink);
+        self.music_sink = Some(sink);
         self.current_path = Some(path.to_path_buf());
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        if let Some(s) = self.sink.take() {
+        if let Some(s) = self.music_sink.take() {
             s.stop();
         }
         self.current_path = None;
     }
 
     pub fn is_playing(&self, path: &Path) -> bool {
-        if let (Some(cur), Some(s)) = (&self.current_path, &self.sink) {
+        if let (Some(cur), Some(s)) = (&self.current_path, &self.music_sink) {
             cur == path && !s.empty()
         } else {
             false
+        }
+    }
+
+    pub fn load_sfx(&mut self, configured_paths: &[PathBuf]) -> Vec<String> {
+        self.sfx_clips.clear();
+        self.last_sfx_idx = None;
+        let mut errors = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+
+        if configured_paths.is_empty() {
+            // Auto-discover conveyor* audio files in CWD or next to exe (like belt.py)
+            let mut search_dirs = Vec::new();
+            if let Ok(cwd) = std::env::current_dir() {
+                search_dirs.push(cwd);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    search_dirs.push(parent.to_path_buf());
+                }
+            }
+            for dir in search_dirs {
+                let mut found = Vec::new();
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && is_audio_file(&p) {
+                            let name_lower = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if name_lower.starts_with("conveyor") {
+                                found.push(p);
+                            }
+                        }
+                    }
+                }
+                if !found.is_empty() {
+                    found.sort();
+                    files.extend(found);
+                    break;
+                }
+            }
+        } else {
+            for p in configured_paths {
+                if p.is_dir() {
+                    if let Ok(entries) = fs::read_dir(p) {
+                        let mut dir_files: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|f| f.is_file() && is_audio_file(f))
+                            .collect();
+                        dir_files.sort();
+                        files.extend(dir_files);
+                    }
+                } else if p.is_file() && is_audio_file(p) {
+                    files.push(p.clone());
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for path in files {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            match fs::read(&path) {
+                Ok(raw) => {
+                    let bytes = Arc::new(raw);
+                    // Validate decoding once upfront
+                    if let Err(e) = Decoder::new(Cursor::new(bytes.as_ref().clone())) {
+                        errors.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.sfx_clips.push(SfxClip { name, path, bytes });
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        errors
+    }
+
+    pub fn play_sfx_random(&mut self, volume: f32) {
+        if self.sfx_clips.is_empty() {
+            return;
+        }
+        let len = self.sfx_clips.len();
+        let idx = if len == 1 {
+            0
+        } else {
+            let mut rng = rand::thread_rng();
+            let mut pick = rng.gen_range(0..len);
+            if Some(pick) == self.last_sfx_idx {
+                pick = (pick + 1 + rng.gen_range(0..(len - 1))) % len;
+            }
+            pick
+        };
+        self.last_sfx_idx = Some(idx);
+        self.play_sfx_index(idx, volume);
+    }
+
+    pub fn play_sfx_index(&mut self, idx: usize, volume: f32) {
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let Some(clip) = self.sfx_clips.get(idx) else {
+            return;
+        };
+        self.sfx_sinks.retain(|s| !s.empty());
+        if self.sfx_sinks.len() >= 12 {
+            // Stop oldest overlapping sink if spamming rapidly
+            let oldest = self.sfx_sinks.remove(0);
+            oldest.stop();
+        }
+        if let Ok(sink) = Sink::try_new(handle) {
+            sink.set_volume(volume.clamp(0.0, 1.5));
+            let bytes = clip.bytes.clone();
+            if let Ok(source) = Decoder::new(Cursor::new(bytes.as_ref().clone())) {
+                sink.append(source);
+                self.sfx_sinks.push(sink);
+            }
+        }
+    }
+}
+
+fn is_audio_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub struct TrashWorker {
+    tx: Sender<PathBuf>,
+}
+
+impl TrashWorker {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        thread::spawn(move || {
+            while let Ok(path) = rx.recv() {
+                if path.exists() {
+                    let _ = trash::delete(&path);
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    pub fn enqueue(&self, path: PathBuf) {
+        let _ = self.tx.send(path);
+    }
+
+    pub fn enqueue_batch(&self, paths: Vec<PathBuf>) {
+        for p in paths {
+            let _ = self.tx.send(p);
         }
     }
 }
