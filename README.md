@@ -33,7 +33,9 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
 - **Comfy Triage UI** (`src/app.rs` + `src/media.rs`):
   - **Live results**: start browsing images while the WARC is still extracting.
   - **Layouts & smooth belt animation**: `1` Belt (5 slots), `2` 3×3 Grid, `3` 5×5 Grid, `G` cycle.
-  - **One-handed arrow triage**: `Right` steps forward, `Down` keeps/flags the focused image, `Left` undoes, `+`/`-` adjusts belt speed.
+  - **One-handed arrow triage**: `Right` steps forward, `Down` keeps/flags the focused image, `Up` sends to `_keepers/favorites/`, `Left` undoes, `+`/`-` adjusts belt speed.
+  - **Reverse Polarity (`🔄 Keep Default`)**: flip the workflow for normal folders—keep everything by default when stepping, and use Click / `Down` to flag bad files for deletion instead.
+  - **Metadata & Peculiarities Alerts (`ℹ META` / `⚠ META`)**: automatically spots EXIF/GPS/XMP, PNG `tEXt`/`iTXt` chunks, GIF comments, format mismatches, and trailing/appended archives (like hidden ZIPs after JPEG EOI / PNG IEND). Filter by `exif`, `gps`, `trailing`, `zip`, etc. in the search box!
   - **Hotkeys tab (`⌨ Hotkeys`)**: lists every shortcut and lets you rebind any key (saved in `storagewars_config.json`).
   - **Conveyor SFX (`🔊 Sounds`)**: load custom `.wav`/`.ogg`/`.mp3`/`.flac` files or folders (or drop `conveyor*` files next to the exe); plays on a separate overlapping `rodio` sink pool so rapid steps and Audio-tab music layer cleanly.
   - **Pitch Black dark mode**: low-glare OLED/night palette by default (toggle `🌙 Pitch Black` / `🌑 Dark` / `☀ Light`).

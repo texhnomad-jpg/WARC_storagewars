@@ -84,6 +84,7 @@ pub enum HotkeyAction {
     Pause,
     Step,
     Keep,
+    Favorite,
     Undo,
     NukePage,
     Faster,
@@ -103,6 +104,7 @@ impl HotkeyAction {
         HotkeyAction::Pause,
         HotkeyAction::Step,
         HotkeyAction::Keep,
+        HotkeyAction::Favorite,
         HotkeyAction::Undo,
         HotkeyAction::NukePage,
         HotkeyAction::Faster,
@@ -121,7 +123,8 @@ impl HotkeyAction {
         match self {
             HotkeyAction::Pause => "Pause / Resume Auto-Belt",
             HotkeyAction::Step => "Step Forward (Trash Leftmost)",
-            HotkeyAction::Keep => "Keep / Unkeep Focused Image",
+            HotkeyAction::Keep => "Keep / Unkeep (or Flag Trash in Reverse Polarity)",
+            HotkeyAction::Favorite => "Favorite -> _keepers/favorites/",
             HotkeyAction::Undo => "Undo Last Trash / Rewind",
             HotkeyAction::NukePage => "Nuke Grid Page (Keep Marked)",
             HotkeyAction::Faster => "Speed Up Belt (-0.5s)",
@@ -141,6 +144,7 @@ impl HotkeyAction {
         match self {
             HotkeyAction::Step => "Secondary built-in: N",
             HotkeyAction::Keep => "Or Left-click image; in Lightbox: K",
+            HotkeyAction::Favorite => "Always sends to _keepers/favorites/ (even in Reverse Polarity)",
             HotkeyAction::Undo => "Secondary built-in: Z",
             HotkeyAction::NukePage => "Works in 3x3 and 5x5 Grid modes",
             HotkeyAction::Faster => "Or click + in the image HUD",
@@ -157,6 +161,7 @@ pub struct Hotkeys {
     pub pause: String,
     pub step: String,
     pub keep: String,
+    pub favorite: String,
     pub undo: String,
     pub nuke_page: String,
     pub faster: String,
@@ -177,6 +182,7 @@ impl Default for Hotkeys {
             pause: Key::Space.name().to_string(),
             step: Key::ArrowRight.name().to_string(),
             keep: Key::ArrowDown.name().to_string(),
+            favorite: Key::ArrowUp.name().to_string(),
             undo: Key::ArrowLeft.name().to_string(),
             nuke_page: Key::Enter.name().to_string(),
             faster: Key::Equals.name().to_string(),
@@ -199,6 +205,7 @@ impl Hotkeys {
             HotkeyAction::Pause => &self.pause,
             HotkeyAction::Step => &self.step,
             HotkeyAction::Keep => &self.keep,
+            HotkeyAction::Favorite => &self.favorite,
             HotkeyAction::Undo => &self.undo,
             HotkeyAction::NukePage => &self.nuke_page,
             HotkeyAction::Faster => &self.faster,
@@ -220,6 +227,7 @@ impl Hotkeys {
             HotkeyAction::Pause => self.pause = name,
             HotkeyAction::Step => self.step = name,
             HotkeyAction::Keep => self.keep = name,
+            HotkeyAction::Favorite => self.favorite = name,
             HotkeyAction::Undo => self.undo = name,
             HotkeyAction::NukePage => self.nuke_page = name,
             HotkeyAction::Faster => self.faster = name,
@@ -264,6 +272,7 @@ pub struct AppConfig {
     pub sound_paths: Vec<PathBuf>,
     pub sfx_volume: f32,
     pub sfx_muted: bool,
+    pub reverse_polarity: bool,
     pub extract: ExtractConfig,
 }
 
@@ -275,6 +284,7 @@ impl Default for AppConfig {
             sound_paths: Vec::new(),
             sfx_volume: 0.75,
             sfx_muted: false,
+            reverse_polarity: false,
             extract: ExtractConfig::default(),
         }
     }

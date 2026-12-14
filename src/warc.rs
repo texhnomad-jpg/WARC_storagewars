@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zip::ZipArchive;
 
-use crate::types::{Category, ExtractConfig, ExtractEvent, ExtractStats, LootItem};
+use crate::types::{Category, ExtractConfig, ExtractEvent, ExtractStats, ItemMark, LootItem};
 
 const RISKY_EXTS: &[&str] = &[
     // executables / libraries
@@ -790,6 +790,7 @@ pub fn extract_warc(
                 path: dest.clone(),
                 original_path: dest,
                 kept_path: None,
+                mark: ItemMark::None,
                 url: target_uri,
                 host,
                 category: meta.category,
@@ -800,6 +801,7 @@ pub fn extract_warc(
                 archive_peek,
                 thumb_path,
                 risky_flags: meta.flags,
+                peculiarities: Vec::new(),
             };
             let _ = tx.send(ExtractEvent::Item(item));
         }
@@ -885,6 +887,7 @@ pub fn scan_existing_folder(folder: &Path) -> Vec<LootItem> {
                 path: p.clone(),
                 original_path: p,
                 kept_path: None,
+                mark: ItemMark::None,
                 url,
                 host,
                 category: cat,
@@ -895,6 +898,7 @@ pub fn scan_existing_folder(folder: &Path) -> Vec<LootItem> {
                 archive_peek,
                 thumb_path: None,
                 risky_flags: Vec::new(),
+                peculiarities: Vec::new(),
             });
         }
     }

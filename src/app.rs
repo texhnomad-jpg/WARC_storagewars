@@ -16,7 +16,7 @@ use crate::config::{AppConfig, HotkeyAction, ThemeMode};
 use crate::media::{
     move_to_keepers, restore_from_keepers, AudioPlayer, CachedTex, ImageCache, TrashWorker,
 };
-use crate::types::{Category, ExtractEvent, ExtractStats, LootItem};
+use crate::types::{Category, ExtractEvent, ExtractStats, ItemMark, LootItem};
 use crate::warc::{extract_warc, scan_existing_folder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,8 @@ pub struct StorageWarsApp {
     undo_stack: VecDeque<Vec<LootItem>>,
     trashed_count: usize,
     kept_count: usize,
+    fav_count: usize,
+    passed_kept_count: usize,
     layout: LayoutMode,
     sort_mode: SortMode,
     sort_desc: bool,
@@ -170,6 +172,8 @@ impl StorageWarsApp {
             undo_stack: VecDeque::new(),
             trashed_count: 0,
             kept_count: 0,
+            fav_count: 0,
+            passed_kept_count: 0,
             layout: LayoutMode::Belt,
             sort_mode: SortMode::Size,
             sort_desc: true,
@@ -198,11 +202,22 @@ impl StorageWarsApp {
     }
 
     fn pending_trash_count(&self) -> usize {
-        self.undo_stack
+        let queued: usize = self
+            .undo_stack
             .iter()
             .flat_map(|b| b.iter())
             .filter(|i| !i.is_kept())
-            .count()
+            .count();
+        let flagged_on_belt: usize = if self.app_cfg.reverse_polarity {
+            self.belt
+                .iter()
+                .flatten()
+                .filter(|i| i.is_trash_flagged())
+                .count()
+        } else {
+            0
+        };
+        queued + flagged_on_belt
     }
 
     fn flush_undo_buffer(&mut self) -> usize {
@@ -214,6 +229,22 @@ impl StorageWarsApp {
                         to_trash.push(item.active_path().clone());
                     }
                 }
+            }
+        }
+        if self.app_cfg.reverse_polarity && !self.safe_mode {
+            let mut removed_from_belt = 0usize;
+            for slot in self.belt.iter_mut() {
+                if let Some(item) = slot {
+                    if item.is_trash_flagged() {
+                        to_trash.push(item.active_path().clone());
+                        *slot = None;
+                        removed_from_belt += 1;
+                    }
+                }
+            }
+            if removed_from_belt > 0 {
+                self.trashed_count += removed_from_belt;
+                self.fill_belt();
             }
         }
         let count = to_trash.len();
@@ -241,6 +272,8 @@ impl StorageWarsApp {
         self.archives.clear();
         self.trashed_count = 0;
         self.kept_count = 0;
+        self.fav_count = 0;
+        self.passed_kept_count = 0;
         self.paused = true;
         self.belt_anim = 0.0;
         self.departing_item = None;
@@ -305,6 +338,10 @@ impl StorageWarsApp {
         item.name.to_ascii_lowercase().contains(&q)
             || item.host.to_ascii_lowercase().contains(&q)
             || item.url.to_ascii_lowercase().contains(&q)
+            || item
+                .peculiarities
+                .iter()
+                .any(|p| p.to_ascii_lowercase().contains(&q))
     }
 
     fn push_item(&mut self, item: LootItem) {
@@ -370,6 +407,10 @@ impl StorageWarsApp {
                 if item.name.to_ascii_lowercase().contains(&q)
                     || item.host.to_ascii_lowercase().contains(&q)
                     || item.url.to_ascii_lowercase().contains(&q)
+                    || item
+                        .peculiarities
+                        .iter()
+                        .any(|p| p.to_ascii_lowercase().contains(&q))
                 {
                     matched.push(item);
                 } else {
@@ -449,7 +490,13 @@ impl StorageWarsApp {
 
         if let Some(Some(out)) = self.belt.pop_front() {
             self.departing_item = Some(out.clone());
-            if !out.is_kept() {
+            if self.app_cfg.reverse_polarity {
+                if out.is_trash_flagged() {
+                    self.push_trash_batch(vec![out]);
+                } else {
+                    self.passed_kept_count += 1;
+                }
+            } else if !out.is_kept() {
                 self.push_trash_batch(vec![out]);
             }
         } else {
@@ -476,7 +523,13 @@ impl StorageWarsApp {
         let mut batch = Vec::new();
         for _ in 0..count {
             if let Some(Some(item)) = self.belt.pop_front() {
-                if !item.is_kept() {
+                if self.app_cfg.reverse_polarity {
+                    if item.is_trash_flagged() {
+                        batch.push(item);
+                    } else {
+                        self.passed_kept_count += 1;
+                    }
+                } else if !item.is_kept() {
                     batch.push(item);
                 }
             }
@@ -531,52 +584,169 @@ impl StorageWarsApp {
     }
 
     fn toggle_keep(&mut self, target_orig: &Path) {
-        let Some(keep_dir) = self.work_dir.as_ref().map(|d| d.join("_keepers")) else {
+        let Some(wd) = self.work_dir.clone() else {
             return;
         };
+        let keep_dir = wd.join("_keepers");
+        let rev = self.app_cfg.reverse_polarity;
+
+        let mut kept_cnt = self.kept_count;
+        let mut fav_cnt = self.fav_count;
+        let mut msg = std::mem::take(&mut self.status_msg);
+        let updated = self.update_item_by_orig(target_orig, |item| {
+            if rev {
+                // Reverse Polarity: Down/Click flags/unflags for deletion
+                match item.mark {
+                    ItemMark::TrashFlag => {
+                        item.mark = ItemMark::None;
+                        msg = format!("Unflagged {} (will keep)", item.name);
+                    }
+                    ItemMark::Favorite | ItemMark::Kept => {
+                        if let Some(kp) = item.kept_path.take() {
+                            if restore_from_keepers(&kp, &item.original_path).is_ok() {
+                                if item.mark == ItemMark::Favorite {
+                                    fav_cnt = fav_cnt.saturating_sub(1);
+                                } else {
+                                    kept_cnt = kept_cnt.saturating_sub(1);
+                                }
+                            } else {
+                                item.kept_path = Some(kp);
+                                return;
+                            }
+                        }
+                        item.mark = ItemMark::TrashFlag;
+                        msg = format!("Flagged {} for trash", item.name);
+                    }
+                    ItemMark::None => {
+                        item.mark = ItemMark::TrashFlag;
+                        msg = format!("Flagged {} for trash", item.name);
+                    }
+                }
+            } else {
+                // Normal Polarity: Down/Click moves to _keepers/
+                if let Some(kept_p) = item.kept_path.take() {
+                    match restore_from_keepers(&kept_p, &item.original_path) {
+                        Ok(_) => {
+                            if item.mark == ItemMark::Favorite {
+                                fav_cnt = fav_cnt.saturating_sub(1);
+                            } else {
+                                kept_cnt = kept_cnt.saturating_sub(1);
+                            }
+                            item.mark = ItemMark::None;
+                            msg = format!("Restored {}", item.name);
+                        }
+                        Err(e) => {
+                            item.kept_path = Some(kept_p);
+                            msg = format!("Restore failed: {e}");
+                        }
+                    }
+                } else {
+                    match move_to_keepers(&item.original_path, &keep_dir) {
+                        Ok(dst) => {
+                            item.kept_path = Some(dst);
+                            item.mark = ItemMark::Kept;
+                            kept_cnt += 1;
+                            msg = format!("Kept {} -> _keepers/", item.name);
+                        }
+                        Err(e) => {
+                            msg = format!("Keep failed: {e}");
+                        }
+                    }
+                }
+            }
+        });
+        self.kept_count = kept_cnt;
+        self.fav_count = fav_cnt;
+        self.status_msg = msg;
+        if let Some(updated_item) = updated {
+            if let Some(lb) = &mut self.lightbox {
+                if lb.original_path == target_orig {
+                    *lb = updated_item;
+                }
+            }
+        }
+    }
+
+    fn toggle_favorite(&mut self, target_orig: &Path) {
+        let Some(wd) = self.work_dir.clone() else {
+            return;
+        };
+        let fav_dir = wd.join("_keepers").join("favorites");
+        let mut kept_cnt = self.kept_count;
+        let mut fav_cnt = self.fav_count;
+        let mut msg = std::mem::take(&mut self.status_msg);
+
+        let updated = self.update_item_by_orig(target_orig, |item| {
+            if item.mark == ItemMark::Favorite {
+                if let Some(kept_p) = item.kept_path.take() {
+                    match restore_from_keepers(&kept_p, &item.original_path) {
+                        Ok(_) => {
+                            fav_cnt = fav_cnt.saturating_sub(1);
+                            item.mark = ItemMark::None;
+                            msg = format!("Removed {} from favorites", item.name);
+                        }
+                        Err(e) => {
+                            item.kept_path = Some(kept_p);
+                            msg = format!("Restore failed: {e}");
+                        }
+                    }
+                }
+            } else {
+                let src = item
+                    .kept_path
+                    .clone()
+                    .unwrap_or_else(|| item.original_path.clone());
+                match move_to_keepers(&src, &fav_dir) {
+                    Ok(dst) => {
+                        if item.mark == ItemMark::Kept {
+                            kept_cnt = kept_cnt.saturating_sub(1);
+                        }
+                        item.kept_path = Some(dst);
+                        item.mark = ItemMark::Favorite;
+                        fav_cnt += 1;
+                        msg = format!("★ Favorited {} -> _keepers/favorites/", item.name);
+                    }
+                    Err(e) => {
+                        msg = format!("Favorite failed: {e}");
+                    }
+                }
+            }
+        });
+        self.kept_count = kept_cnt;
+        self.fav_count = fav_cnt;
+        self.status_msg = msg;
+        if let Some(updated_item) = updated {
+            if let Some(lb) = &mut self.lightbox {
+                if lb.original_path == target_orig {
+                    *lb = updated_item;
+                }
+            }
+        }
+    }
+
+    fn update_item_by_orig<F: FnMut(&mut LootItem)>(
+        &mut self,
+        target_orig: &Path,
+        mut f: F,
+    ) -> Option<LootItem> {
         for slot in self.belt.iter_mut() {
             if let Some(item) = slot {
                 if item.original_path == target_orig {
-                    Self::flip_item_keep(
-                        item,
-                        &keep_dir,
-                        &mut self.kept_count,
-                        &mut self.status_msg,
-                    );
-                    if let Some(lb) = &mut self.lightbox {
-                        if lb.original_path == target_orig {
-                            *lb = item.clone();
-                        }
-                    }
-                    return;
+                    f(item);
+                    return Some(item.clone());
                 }
             }
         }
         for item in self.remaining.iter_mut() {
             if item.original_path == target_orig {
-                Self::flip_item_keep(
-                    item,
-                    &keep_dir,
-                    &mut self.kept_count,
-                    &mut self.status_msg,
-                );
-                if let Some(lb) = &mut self.lightbox {
-                    if lb.original_path == target_orig {
-                        *lb = item.clone();
-                    }
-                }
-                return;
+                f(item);
+                return Some(item.clone());
             }
         }
         for item in self.filtered_out.iter_mut() {
             if item.original_path == target_orig {
-                Self::flip_item_keep(
-                    item,
-                    &keep_dir,
-                    &mut self.kept_count,
-                    &mut self.status_msg,
-                );
-                return;
+                f(item);
+                return Some(item.clone());
             }
         }
         for vec in [
@@ -587,47 +757,12 @@ impl StorageWarsApp {
         ] {
             for item in vec.iter_mut() {
                 if item.original_path == target_orig {
-                    Self::flip_item_keep(
-                        item,
-                        &keep_dir,
-                        &mut self.kept_count,
-                        &mut self.status_msg,
-                    );
-                    return;
+                    f(item);
+                    return Some(item.clone());
                 }
             }
         }
-    }
-
-    fn flip_item_keep(
-        item: &mut LootItem,
-        keep_dir: &Path,
-        kept_count: &mut usize,
-        status_msg: &mut String,
-    ) {
-        if let Some(kept_p) = item.kept_path.take() {
-            match restore_from_keepers(&kept_p, &item.original_path) {
-                Ok(_) => {
-                    *kept_count = kept_count.saturating_sub(1);
-                    *status_msg = format!("Restored {}", item.name);
-                }
-                Err(e) => {
-                    item.kept_path = Some(kept_p);
-                    *status_msg = format!("Restore failed: {e}");
-                }
-            }
-        } else {
-            match move_to_keepers(&item.original_path, keep_dir) {
-                Ok(dst) => {
-                    item.kept_path = Some(dst);
-                    *kept_count += 1;
-                    *status_msg = format!("Kept {} -> _keepers/", item.name);
-                }
-                Err(e) => {
-                    *status_msg = format!("Keep failed: {e}");
-                }
-            }
-        }
+        None
     }
 
     fn poll_extractor(&mut self) {
@@ -700,14 +835,19 @@ impl StorageWarsApp {
         let hk = self.app_cfg.hotkeys.clone();
 
         if self.lightbox.is_some() {
-            let (close, keep) = ctx.input(|i| {
+            let (close, keep, fav) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::Escape) || hk.pressed(i, HotkeyAction::Zoom),
                     i.key_pressed(Key::K) || hk.pressed(i, HotkeyAction::Keep),
+                    hk.pressed(i, HotkeyAction::Favorite),
                 )
             });
             if close {
                 self.lightbox = None;
+            } else if fav {
+                if let Some(lb) = self.lightbox.clone() {
+                    self.toggle_favorite(&lb.original_path);
+                }
             } else if keep {
                 if let Some(lb) = self.lightbox.clone() {
                     self.toggle_keep(&lb.original_path);
@@ -730,6 +870,7 @@ impl StorageWarsApp {
             do_pause,
             do_step,
             do_keep,
+            do_fav,
             do_nuke,
             do_undo,
             do_faster,
@@ -746,6 +887,7 @@ impl StorageWarsApp {
                 hk.pressed(i, HotkeyAction::Pause),
                 hk.pressed(i, HotkeyAction::Step) || i.key_pressed(Key::N),
                 hk.pressed(i, HotkeyAction::Keep),
+                hk.pressed(i, HotkeyAction::Favorite),
                 hk.pressed(i, HotkeyAction::NukePage),
                 hk.pressed(i, HotkeyAction::Undo) || i.key_pressed(Key::Z),
                 hk.pressed(i, HotkeyAction::Faster),
@@ -769,6 +911,11 @@ impl StorageWarsApp {
         if do_keep {
             if let Some(item) = self.target_item() {
                 self.toggle_keep(&item.original_path);
+            }
+        }
+        if do_fav {
+            if let Some(item) = self.target_item() {
+                self.toggle_favorite(&item.original_path);
             }
         }
         if do_nuke && self.layout != LayoutMode::Belt {
@@ -845,8 +992,11 @@ impl StorageWarsApp {
                     }
                     let keepers_dir = wd.join("_keepers");
                     if ui
-                        .button(format!("⭐ Keepers ({})", self.kept_count))
-                        .on_hover_text("Open _keepers folder")
+                        .button(format!(
+                            "⭐ Keepers ({})  ★ Favs ({})",
+                            self.kept_count, self.fav_count
+                        ))
+                        .on_hover_text("Open _keepers folder (favorites are in _keepers/favorites/)")
                         .clicked()
                     {
                         let target = if keepers_dir.exists() {
@@ -923,6 +1073,29 @@ impl StorageWarsApp {
                 if trash_btn.clicked() {
                     let flushed = self.flush_undo_buffer();
                     self.status_msg = format!("Sent {flushed} skipped item(s) to Recycle Bin.");
+                }
+
+                let pol_label = if self.app_cfg.reverse_polarity {
+                    RichText::new("🔄 Keep Default (Rev)")
+                        .color(Color32::from_rgb(100, 210, 255))
+                } else {
+                    RichText::new("⚡ Trash Default")
+                };
+                if ui
+                    .button(pol_label)
+                    .on_hover_text(
+                        "Reverse Polarity: Keep by default on step, and use Click/Down to flag files for deletion instead",
+                    )
+                    .clicked()
+                {
+                    self.app_cfg.reverse_polarity = !self.app_cfg.reverse_polarity;
+                    self.app_cfg.save();
+                    self.status_msg = if self.app_cfg.reverse_polarity {
+                        "Reverse Polarity ON: items are KEPT by default; click/Down flags for trash."
+                            .to_string()
+                    } else {
+                        "Normal Polarity ON: items are TRASHED on step unless kept.".to_string()
+                    };
                 }
 
                 ui.checkbox(&mut self.safe_mode, "Safe Mode");
@@ -1027,16 +1200,38 @@ impl StorageWarsApp {
             if ui.button("⏭ Step").clicked() {
                 self.advance_one();
             }
+            let keep_btn_text = if self.app_cfg.reverse_polarity {
+                "🗑 Flag Trash"
+            } else {
+                "⭐ Keep"
+            };
             if ui
-                .button("⭐ Keep")
+                .button(keep_btn_text)
                 .on_hover_text(format!(
-                    "Keep/Unkeep focused image ({})",
+                    "{} ({})",
+                    if self.app_cfg.reverse_polarity {
+                        "Flag/Unflag focused image for deletion"
+                    } else {
+                        "Keep/Unkeep focused image"
+                    },
                     self.app_cfg.hotkeys.keep
                 ))
                 .clicked()
             {
                 if let Some(item) = self.target_item() {
                     self.toggle_keep(&item.original_path);
+                }
+            }
+            if ui
+                .button("★ Fav")
+                .on_hover_text(format!(
+                    "Send focused image to _keepers/favorites/ ({})",
+                    self.app_cfg.hotkeys.favorite
+                ))
+                .clicked()
+            {
+                if let Some(item) = self.target_item() {
+                    self.toggle_favorite(&item.original_path);
                 }
             }
             if self.layout != LayoutMode::Belt && ui.button("💥 Nuke Page").clicked() {
@@ -1108,12 +1303,24 @@ impl StorageWarsApp {
             }
 
             ui.separator();
-            ui.label(format!(
-                "Kept: {}  |  Skipped: {}  |  Queue: {}",
-                self.kept_count,
-                self.trashed_count,
-                self.visible_image_count()
-            ));
+            let stats_txt = if self.app_cfg.reverse_polarity {
+                format!(
+                    "Kept(pass): {}  |  ★ Favs: {}  |  Trashed: {}  |  Queue: {}",
+                    self.passed_kept_count,
+                    self.fav_count,
+                    self.trashed_count,
+                    self.visible_image_count()
+                )
+            } else {
+                format!(
+                    "Kept: {}  |  ★ Favs: {}  |  Skipped: {}  |  Queue: {}",
+                    self.kept_count,
+                    self.fav_count,
+                    self.trashed_count,
+                    self.visible_image_count()
+                )
+            };
+            ui.label(stats_txt);
         });
         ui.separator();
 
@@ -1159,7 +1366,8 @@ impl StorageWarsApp {
                     let x = avail.left() + col as f32 * (cw + gap);
                     let y = avail.top() + row as f32 * (ch + gap);
                     let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, ch));
-                    let is_doomed = idx == 0 && !self.safe_mode;
+                    let is_doomed =
+                        idx == 0 && !self.safe_mode && !self.app_cfg.reverse_polarity;
                     let is_focus = focus_idx == Some(idx);
                     self.draw_image_slot(
                         ui,
@@ -1223,7 +1431,8 @@ impl StorageWarsApp {
                     } else {
                         target_rect
                     };
-                    let is_doomed = i == 0 && !self.safe_mode;
+                    let is_doomed =
+                        i == 0 && !self.safe_mode && !self.app_cfg.reverse_polarity;
                     let is_focus = focus_idx == Some(i);
                     self.draw_image_slot(
                         ui,
@@ -1245,19 +1454,30 @@ impl StorageWarsApp {
                         (Some(w), Some(h)) => format!("  •  {w}×{h}"),
                         _ => String::new(),
                     };
+                    let meta_note = if !center.peculiarities.is_empty() {
+                        format!("  •  [ℹ {}]", center.peculiarities.join(" | "))
+                    } else {
+                        String::new()
+                    };
                     let caption = format!(
-                        "{}{}  •  {:.1} KB  •  {}",
+                        "{}{}  •  {:.1} KB  •  {}{}",
                         center.name,
                         dims,
                         center.size as f64 / 1024.0,
-                        center.host
+                        center.host,
+                        meta_note
                     );
+                    let cap_color = if !center.peculiarities.is_empty() {
+                        Color32::from_rgb(235, 195, 110)
+                    } else {
+                        Color32::from_rgb(175, 182, 196)
+                    };
                     ui.painter().text(
                         Pos2::new(avail.center().x, belt_area.bottom() + 14.0),
                         Align2::CENTER_CENTER,
                         caption,
                         egui::FontId::proportional(14.0),
-                        Color32::from_rgb(175, 182, 196),
+                        cap_color,
                     );
                 }
             }
@@ -1342,7 +1562,21 @@ impl StorageWarsApp {
             }
         }
 
-        if item.is_kept() {
+        if item.is_favorite() {
+            painter.rect_stroke(
+                rect.shrink(2.0),
+                CornerRadius::same(4),
+                Stroke::new(3.0, Color32::from_rgb(245, 195, 50)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.left_top() + Vec2::new(6.0, 4.0),
+                Align2::LEFT_TOP,
+                "★ FAV",
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(245, 195, 50),
+            );
+        } else if item.is_kept() {
             painter.rect_stroke(
                 rect.shrink(2.0),
                 CornerRadius::same(4),
@@ -1355,6 +1589,20 @@ impl StorageWarsApp {
                 "KEPT",
                 egui::FontId::proportional(13.0),
                 Color32::from_rgb(60, 220, 90),
+            );
+        } else if item.is_trash_flagged() {
+            painter.rect_stroke(
+                rect.shrink(2.0),
+                CornerRadius::same(4),
+                Stroke::new(3.0, Color32::from_rgb(225, 65, 65)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.left_top() + Vec2::new(6.0, 4.0),
+                Align2::LEFT_TOP,
+                "TRASH",
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(225, 65, 65),
             );
         } else if is_doomed {
             painter.rect_stroke(
@@ -1372,8 +1620,31 @@ impl StorageWarsApp {
             );
         }
 
+        if !item.peculiarities.is_empty() {
+            let has_warn = item.peculiarities.iter().any(|p| p.starts_with('⚠'));
+            let badge_color = if has_warn {
+                Color32::from_rgb(255, 165, 60)
+            } else {
+                Color32::from_rgb(100, 200, 240)
+            };
+            let badge_txt = if has_warn { "⚠ META" } else { "ℹ META" };
+            painter.text(
+                rect.right_top() + Vec2::new(-6.0, 4.0),
+                Align2::RIGHT_TOP,
+                badge_txt,
+                egui::FontId::proportional(12.0),
+                badge_color,
+            );
+        }
+
         let keep_key = self.app_cfg.hotkeys.keep.clone();
+        let fav_key = self.app_cfg.hotkeys.favorite.clone();
         let zoom_key = self.app_cfg.hotkeys.zoom.clone();
+        let click_action = if self.app_cfg.reverse_polarity {
+            "Flag Trash"
+        } else {
+            "Keep"
+        };
         resp.on_hover_ui(|ui| {
             ui.label(RichText::new(&item.name).strong());
             let dims = match (item.width, item.height) {
@@ -1385,12 +1656,15 @@ impl StorageWarsApp {
                 item.size as f64 / 1024.0,
                 item.host
             ));
+            for p in &item.peculiarities {
+                ui.colored_label(Color32::from_rgb(240, 195, 95), p);
+            }
             if !item.url.is_empty() {
                 ui.label(RichText::new(&item.url).small().weak());
             }
             ui.label(
                 RichText::new(format!(
-                    "Left-click / {keep_key}: Keep  |  Right-click / {zoom_key}: Zoom"
+                    "Click / {keep_key}: {click_action}  |  {fav_key}: ★ Fav  |  Right-click / {zoom_key}: Zoom"
                 ))
                 .small(),
             );
@@ -1407,6 +1681,7 @@ impl StorageWarsApp {
         let inner_rect = card_rect.shrink(12.0);
         let mut close_requested = false;
         let mut toggle_keep_requested = false;
+        let mut toggle_fav_requested = false;
 
         Area::new(Id::new("lightbox_overlay"))
             .fixed_pos(Pos2::ZERO)
@@ -1442,13 +1717,27 @@ impl StorageWarsApp {
                     // Compact top bar at the TOP of the centered lightbox
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("🔍 {}", item.name)).strong());
-                        let label = if item.is_kept() {
+                        let label = if self.app_cfg.reverse_polarity {
+                            if item.is_trash_flagged() {
+                                "🗑 Flagged Trash (K)"
+                            } else {
+                                "🗑 Flag Trash (K)"
+                            }
+                        } else if item.is_kept() && !item.is_favorite() {
                             "✅ KEPT (K)"
                         } else {
                             "⭐ Keep (K)"
                         };
                         if ui.button(label).clicked() {
                             toggle_keep_requested = true;
+                        }
+                        let fav_label = if item.is_favorite() {
+                            "★ FAVORITE"
+                        } else {
+                            "☆ Fav"
+                        };
+                        if ui.button(fav_label).clicked() {
+                            toggle_fav_requested = true;
                         }
                         if !item.url.is_empty() {
                             if ui.button("📋 Copy URL").clicked() {
@@ -1470,6 +1759,13 @@ impl StorageWarsApp {
                     });
                     if !item.url.is_empty() {
                         ui.label(RichText::new(&item.url).small().weak());
+                    }
+                    if !item.peculiarities.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for p in &item.peculiarities {
+                                ui.colored_label(Color32::from_rgb(240, 195, 95), p);
+                            }
+                        });
                     }
                     ui.separator();
 
@@ -1553,6 +1849,9 @@ impl StorageWarsApp {
 
         if toggle_keep_requested {
             self.toggle_keep(&item.original_path);
+        }
+        if toggle_fav_requested {
+            self.toggle_favorite(&item.original_path);
         }
         if close_requested {
             self.lightbox = None;
@@ -1892,7 +2191,26 @@ impl eframe::App for StorageWarsApp {
         }
 
         self.poll_extractor();
-        self.images.poll(ctx);
+        let discovered_meta = self.images.poll(ctx);
+        for (path, meta) in discovered_meta {
+            for slot in self.belt.iter_mut() {
+                if let Some(item) = slot {
+                    if item.active_path() == &path && item.peculiarities.is_empty() {
+                        item.peculiarities = meta.clone();
+                    }
+                }
+            }
+            for item in self.remaining.iter_mut() {
+                if item.active_path() == &path && item.peculiarities.is_empty() {
+                    item.peculiarities = meta.clone();
+                }
+            }
+            if let Some(lb) = &mut self.lightbox {
+                if lb.active_path() == &path && lb.peculiarities.is_empty() {
+                    lb.peculiarities = meta;
+                }
+            }
+        }
         self.handle_keys(ctx);
 
         if self.belt_anim > 0.0 {

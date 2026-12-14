@@ -36,11 +36,20 @@ impl Category {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemMark {
+    None,
+    Kept,
+    Favorite,
+    TrashFlag,
+}
+
 #[derive(Debug, Clone)]
 pub struct LootItem {
     pub path: PathBuf,
     pub original_path: PathBuf,
     pub kept_path: Option<PathBuf>,
+    pub mark: ItemMark,
     pub name: String,
     pub url: String,
     pub host: String,
@@ -52,6 +61,7 @@ pub struct LootItem {
     pub archive_peek: Option<String>,
     pub thumb_path: Option<PathBuf>,
     pub risky_flags: Vec<String>,
+    pub peculiarities: Vec<String>,
 }
 
 impl LootItem {
@@ -60,7 +70,15 @@ impl LootItem {
     }
 
     pub fn is_kept(&self) -> bool {
-        self.kept_path.is_some()
+        matches!(self.mark, ItemMark::Kept | ItemMark::Favorite)
+    }
+
+    pub fn is_favorite(&self) -> bool {
+        self.mark == ItemMark::Favorite
+    }
+
+    pub fn is_trash_flagged(&self) -> bool {
+        self.mark == ItemMark::TrashFlag
     }
 }
 

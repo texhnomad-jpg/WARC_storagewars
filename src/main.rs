@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod inspect;
 mod media;
 mod types;
 mod warc;

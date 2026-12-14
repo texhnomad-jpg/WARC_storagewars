@@ -14,6 +14,8 @@ use image::{AnimationDecoder, ImageReader, Limits};
 use rand::Rng;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 
+use crate::inspect::inspect_peculiarities;
+
 const AUDIO_EXTS: &[&str] = &["wav", "ogg", "mp3", "flac"];
 
 pub struct DecodedFrames {
@@ -21,6 +23,7 @@ pub struct DecodedFrames {
     pub is_full: bool,
     pub frames: Vec<(ColorImage, Duration)>,
     pub orig_dims: Option<(u32, u32)>,
+    pub peculiarities: Vec<String>,
 }
 
 pub enum CachedTex {
@@ -58,7 +61,8 @@ impl ImageCache {
         self.in_flight.clear();
     }
 
-    pub fn poll(&mut self, ctx: &Context) {
+    pub fn poll(&mut self, ctx: &Context) -> Vec<(PathBuf, Vec<String>)> {
+        let mut discovered_meta = Vec::new();
         while let Ok(res) = self.rx.try_recv() {
             self.in_flight.remove(&(res.path.clone(), res.is_full));
             let map = if res.is_full {
@@ -74,6 +78,9 @@ impl ImageCache {
                     let name = format!("img_{}_{}_{}", res.path.display(), res.is_full, idx);
                     let handle = ctx.load_texture(name, img, TextureOptions::LINEAR);
                     textures.push((handle, delay));
+                }
+                if !res.peculiarities.is_empty() {
+                    discovered_meta.push((res.path.clone(), res.peculiarities.clone()));
                 }
                 map.insert(
                     res.path,
@@ -96,6 +103,7 @@ impl ImageCache {
                 }
             }
         }
+        discovered_meta
     }
 
     pub fn get_or_load(&mut self, path: &Path, full: bool) -> Option<&CachedTex> {
@@ -110,11 +118,13 @@ impl ImageCache {
                 rayon::spawn(move || {
                     let max_dim = if full { 2400 } else { 720 };
                     let decoded = decode_image_safe(&p, max_dim, full);
+                    let peculiarities = inspect_peculiarities(&p);
                     let _ = tx.send(DecodedFrames {
                         path: p,
                         is_full: full,
                         frames: decoded.0,
                         orig_dims: decoded.1,
+                        peculiarities,
                     });
                 });
             }
