@@ -4,7 +4,7 @@ A fast, safe, all-in-one Rust desktop app for playing **Storage Wars** with `arc
 
 Combines defensive extraction of WARC files with an upgraded GPU-accelerated conveyor-belt & grid triage UI, plus live streaming extraction, undoable Recycle Bin, audio/video/archive previews, and FFmpeg video thumbnails.
 
-<img width="1439" height="891" alt="image" src="https://github.com/user-attachments/assets/065e40bd-7d20-4aaa-9ab5-e812deaac03f" />
+<img width="1375" height="934" alt="image" src="https://github.com/user-attachments/assets/9b65a522-4bdd-4e29-a724-6d1ac07ca3fb" />
 
 
 ## Build & Run
