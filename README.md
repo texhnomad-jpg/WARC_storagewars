@@ -4,8 +4,7 @@ A fast, safe, all-in-one Rust desktop app for playing **Storage Wars** with `arc
 
 Combines defensive extraction of WARC files with an upgraded GPU-accelerated conveyor-belt & grid triage UI, plus live streaming extraction, undoable Recycle Bin, audio/video/archive previews, and FFmpeg video thumbnails.
 
-<img width="1320" height="928" alt="image" src="https://github.com/user-attachments/assets/796121d0-e516-4a2b-9fa4-2820526b5b93" />
-
+<img width="1439" height="891" alt="image" src="https://github.com/user-attachments/assets/065e40bd-7d20-4aaa-9ab5-e812deaac03f" />
 
 
 ## Build & Run
@@ -26,7 +25,8 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
 
 - **Streaming WARC / multi-member WARC.GZ extractor** (`src/warc.rs`):
   - Handles HTTP chunked transfer encoding, magic-byte sniffing, and `RISKY_EXTS` / `RISKY_MAGIC` / `<html` / `<script` / `<svg` detection.
-  - **Goodies-only by default**: skips HTML/JS/CSS/risky payloads without writing them to disk (optional `_quarantine/*.risky` toggle in `Filter` settings).
+  - **Goodies-only by default (in-RAM pre-classification)**: buffers the first 8 KB in memory and skips HTML/JS/CSS/risky payloads *before* writing `.partial` to disk, avoiding unnecessary Windows Defender alerts (optional `_quarantine/*.risky` toggle in `Filter` settings).
+  - **Progress & skip breakdown**: shows archive `%` read and why records were skipped (`HTTP!=200`, `web/risky`, `size`, `tiny/banner`) in both the UI and CMD console.
   - **Dimension & banner filtering**: fast header-only image dimension check skips `< 96x96` tracking pixels/icons and extreme spacer banners.
   - **Cross-WARC dedupe & resume**: reads/appends `manifest.csv` by SHA-256.
   - **Safe `.zip` peeking**: reads central directory only (never extracts) and warns if risky extensions are inside.
@@ -44,4 +44,4 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
   - **32-step Undo + Instant `Send to Trash` button**: trashed items sit in a deferred buffer before hitting the Recycle Bin (`Z` / `Left` rescues them), or click **`🗑 Send to Trash (N)`** in the top bar anytime to flush progress immediately.
   - **Safe Mode**: toggle `Safe Mode` to browse without trashing anything.
   - **Centered Lightbox Zoom (`Right-click` or `F`)**: full-screen centered overlay with animated GIF playback, original URL copy, Wayback Machine link, host, and dimensions.
-  - **Other Goodies Tabs**: `Video` (thumbnails + `ffplay` launch), `Audio` (built-in `rodio` player), `Docs`, and `Archives` (with zip contents peek).
+  - **Other Goodies Tabs**: `Video` (thumbnails + `ffplay` launch), `Audio` (built-in `rodio` player), `Docs` (built-in pure-Rust **Safe Document Viewer** for `.pdf`, `.docx`, `.odt`, `.epub`, `.rtf`, `.txt`, `.csv` with PDF `/JavaScript` / `/OpenAction` / `/Launch` warnings), and `Archives` (with zip contents peek)—all with `⭐ Keep`, `☆ Fav`, and `🗑 Trash` buttons.

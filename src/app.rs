@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 
 use crate::config::{AppConfig, HotkeyAction, ThemeMode};
+use crate::docview::{preview_document, DocPreview};
 use crate::media::{
     move_to_keepers, restore_from_keepers, AudioPlayer, CachedTex, ImageCache, TrashWorker,
 };
@@ -131,6 +132,7 @@ pub struct StorageWarsApp {
     last_tick: Instant,
     hovered_item: Option<LootItem>,
     lightbox: Option<LootItem>,
+    doc_viewer: Option<(LootItem, DocPreview)>,
 
     // Other category items
     videos: Vec<LootItem>,
@@ -185,6 +187,7 @@ impl StorageWarsApp {
             last_tick: Instant::now(),
             hovered_item: None,
             lightbox: None,
+            doc_viewer: None,
             videos: Vec::new(),
             audios: Vec::new(),
             docs: Vec::new(),
@@ -278,6 +281,7 @@ impl StorageWarsApp {
         self.belt_anim = 0.0;
         self.departing_item = None;
         self.lightbox = None;
+        self.doc_viewer = None;
         self.images.clear();
         self.audio_player.stop();
     }
@@ -791,11 +795,12 @@ impl StorageWarsApp {
             self.extracting = false;
             self.extract_rx = None;
             self.status_msg = format!(
-                "Done: {} saved, {} dupes, {} skipped ({} records)",
+                "Done ({:.1}% read): {} saved, {} dupes, {} skipped ({})",
+                self.extract_stats.progress_frac() * 100.0,
                 self.extract_stats.saved,
                 self.extract_stats.dupes,
                 self.extract_stats.skipped,
-                self.extract_stats.records
+                self.extract_stats.breakdown()
             );
         }
     }
@@ -832,6 +837,13 @@ impl StorageWarsApp {
             return;
         }
 
+        if self.doc_viewer.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.doc_viewer = None;
+            }
+            return;
+        }
+
         let hk = self.app_cfg.hotkeys.clone();
 
         if self.lightbox.is_some() {
@@ -844,6 +856,7 @@ impl StorageWarsApp {
             });
             if close {
                 self.lightbox = None;
+        self.doc_viewer = None;
             } else if fav {
                 if let Some(lb) = self.lightbox.clone() {
                     self.toggle_favorite(&lb.original_path);
@@ -1117,13 +1130,19 @@ impl StorageWarsApp {
 
             if self.extracting {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    let frac = self.extract_stats.progress_frac();
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(130.0)
+                            .text(format!("{:.1}%", frac * 100.0)),
+                    );
                     ui.label(format!(
-                        "Extracting... {} records | {} saved | {} dupes | {} skipped",
+                        "{} records | {} saved | {} dupes | {} skipped ({})",
                         self.extract_stats.records,
                         self.extract_stats.saved,
                         self.extract_stats.dupes,
-                        self.extract_stats.skipped
+                        self.extract_stats.skipped,
+                        self.extract_stats.breakdown()
                     ));
                     if ui.button("⏹ Stop").clicked() {
                         if let Some(c) = &self.extract_cancel {
@@ -1855,6 +1874,7 @@ impl StorageWarsApp {
         }
         if close_requested {
             self.lightbox = None;
+        self.doc_viewer = None;
         }
     }
 
@@ -2076,6 +2096,9 @@ impl StorageWarsApp {
         }
 
         let mut keep_req: Option<PathBuf> = None;
+        let mut fav_req: Option<PathBuf> = None;
+        let mut trash_req: Option<PathBuf> = None;
+        let mut preview_doc_req: Option<LootItem> = None;
         let mut play_audio_req: Option<PathBuf> = None;
         let mut stop_audio = false;
 
@@ -2103,7 +2126,9 @@ impl StorageWarsApp {
                                     item.size as f64 / 1024.0,
                                     item.host
                                 ));
-                                if item.is_kept() {
+                                if item.is_favorite() {
+                                    ui.colored_label(Color32::from_rgb(245, 195, 50), "★ FAV");
+                                } else if item.is_kept() {
                                     ui.colored_label(Color32::from_rgb(60, 220, 90), "KEPT");
                                 }
                             });
@@ -2115,7 +2140,7 @@ impl StorageWarsApp {
                             }
                             ui.horizontal(|ui| {
                                 if ui
-                                    .button(if item.is_kept() {
+                                    .button(if item.is_kept() && !item.is_favorite() {
                                         "Undo Keep"
                                     } else {
                                         "⭐ Keep"
@@ -2123,6 +2148,41 @@ impl StorageWarsApp {
                                     .clicked()
                                 {
                                     keep_req = Some(item.original_path.clone());
+                                }
+                                if ui
+                                    .button(if item.is_favorite() {
+                                        "★ Unfav"
+                                    } else {
+                                        "☆ Fav"
+                                    })
+                                    .clicked()
+                                {
+                                    fav_req = Some(item.original_path.clone());
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.safe_mode,
+                                        egui::Button::new(
+                                            RichText::new("🗑 Trash").color(if self.safe_mode {
+                                                Color32::GRAY
+                                            } else {
+                                                Color32::from_rgb(235, 110, 110)
+                                            }),
+                                        ),
+                                    )
+                                    .on_hover_text(if self.safe_mode {
+                                        "Disabled in Safe Mode"
+                                    } else {
+                                        "Send this file to the Recycle Bin"
+                                    })
+                                    .clicked()
+                                {
+                                    trash_req = Some(item.original_path.clone());
+                                }
+                                if cat == Category::Documents {
+                                    if ui.button("📖 Preview Safely").clicked() {
+                                        preview_doc_req = Some(item.clone());
+                                    }
                                 }
                                 if cat == Category::Audio {
                                     let playing = self.audio_player.is_playing(item.active_path());
@@ -2160,12 +2220,197 @@ impl StorageWarsApp {
         if let Some(orig) = keep_req {
             self.toggle_keep(&orig);
         }
+        if let Some(orig) = fav_req {
+            self.toggle_favorite(&orig);
+        }
+        if let Some(orig) = trash_req {
+            self.trash_list_item(cat, &orig);
+        }
+        if let Some(doc) = preview_doc_req {
+            let preview = preview_document(doc.active_path());
+            self.doc_viewer = Some((doc, preview));
+        }
         if stop_audio {
             self.audio_player.stop();
         }
         if let Some(p) = play_audio_req {
             if let Err(e) = self.audio_player.play(&p) {
                 self.status_msg = format!("Audio error: {e}");
+            }
+        }
+    }
+
+    fn trash_list_item(&mut self, cat: Category, target_orig: &Path) {
+        if self.safe_mode {
+            return;
+        }
+        let list = match cat {
+            Category::Video => &mut self.videos,
+            Category::Audio => &mut self.audios,
+            Category::Documents => &mut self.docs,
+            Category::Archives => &mut self.archives,
+            _ => return,
+        };
+        if let Some(pos) = list.iter().position(|i| i.original_path == target_orig) {
+            let item = list.remove(pos);
+            if self.audio_player.current_path.as_deref() == Some(item.active_path().as_path()) {
+                self.audio_player.stop();
+            }
+            if item.is_favorite() {
+                self.fav_count = self.fav_count.saturating_sub(1);
+            } else if item.is_kept() {
+                self.kept_count = self.kept_count.saturating_sub(1);
+            }
+            self.trashed_count += 1;
+            self.trash_worker.enqueue(item.active_path().clone());
+            self.status_msg = format!("Sent {} to Recycle Bin.", item.name);
+        }
+    }
+
+    fn draw_doc_viewer(&mut self, ctx: &egui::Context) {
+        let Some((item, preview)) = self.doc_viewer.take() else {
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        let card_rect = screen.shrink(32.0);
+        let inner_rect = card_rect.shrink(14.0);
+        let mut close_requested = false;
+        let mut keep_req = false;
+        let mut fav_req = false;
+        let mut trash_req = false;
+
+        Area::new(Id::new("doc_viewer_overlay"))
+            .fixed_pos(Pos2::ZERO)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                let bg_resp = ui.allocate_rect(screen, Sense::click());
+                ui.painter()
+                    .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(225));
+                if bg_resp.clicked() {
+                    if let Some(pos) = bg_resp.interact_pointer_pos() {
+                        if !card_rect.contains(pos) {
+                            close_requested = true;
+                        }
+                    }
+                }
+
+                let card_bg = match self.app_cfg.theme {
+                    ThemeMode::PitchBlack => Color32::from_rgb(10, 10, 13),
+                    ThemeMode::Dark => Color32::from_rgb(22, 22, 26),
+                    ThemeMode::Light => Color32::from_rgb(245, 245, 248),
+                };
+                ui.painter().rect_filled(card_rect, CornerRadius::same(8), card_bg);
+                ui.painter().rect_stroke(
+                    card_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, Color32::from_rgb(55, 58, 70)),
+                    egui::StrokeKind::Inside,
+                );
+
+                ui.scope_builder(UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("📖 {}", item.name)).strong());
+                        ui.label(RichText::new(&preview.kind).small().weak());
+
+                        if ui
+                            .button(if item.is_kept() && !item.is_favorite() {
+                                "✅ KEPT"
+                            } else {
+                                "⭐ Keep"
+                            })
+                            .clicked()
+                        {
+                            keep_req = true;
+                        }
+                        if ui
+                            .button(if item.is_favorite() {
+                                "★ FAVORITE"
+                            } else {
+                                "☆ Fav"
+                            })
+                            .clicked()
+                        {
+                            fav_req = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.safe_mode,
+                                egui::Button::new(
+                                    RichText::new("🗑 Trash").color(Color32::from_rgb(235, 110, 110)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            trash_req = true;
+                        }
+                        if ui.button("📋 Copy Text").clicked() {
+                            ctx.copy_text(preview.text.clone());
+                            self.status_msg = "Copied extracted document text.".to_string();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("✖ Close (Esc)").clicked() {
+                                close_requested = true;
+                            }
+                        });
+                    });
+
+                    if !item.url.is_empty() {
+                        ui.label(RichText::new(&item.url).small().weak());
+                    }
+                    if !preview.warnings.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for w in &preview.warnings {
+                                ui.colored_label(Color32::from_rgb(255, 170, 70), w);
+                            }
+                        });
+                    }
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut text_ro = preview.text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text_ro)
+                                    .desired_width(f32::INFINITY)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                });
+            });
+
+        if trash_req {
+            self.trash_list_item(Category::Documents, &item.original_path);
+            return;
+        }
+        if !close_requested {
+            self.doc_viewer = Some((item.clone(), preview));
+        }
+        if keep_req {
+            self.toggle_keep(&item.original_path);
+            if let Some((ref mut d, _)) = self.doc_viewer {
+                if let Some(updated) = self
+                    .docs
+                    .iter()
+                    .find(|x| x.original_path == d.original_path)
+                    .cloned()
+                {
+                    *d = updated;
+                }
+            }
+        }
+        if fav_req {
+            self.toggle_favorite(&item.original_path);
+            if let Some((ref mut d, _)) = self.doc_viewer {
+                if let Some(updated) = self
+                    .docs
+                    .iter()
+                    .find(|x| x.original_path == d.original_path)
+                    .cloned()
+                {
+                    *d = updated;
+                }
             }
         }
     }
@@ -2260,6 +2505,7 @@ impl eframe::App for StorageWarsApp {
         });
 
         self.draw_lightbox(ctx);
+        self.draw_doc_viewer(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

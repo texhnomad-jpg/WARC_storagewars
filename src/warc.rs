@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -321,6 +321,19 @@ fn generate_ffmpeg_thumb(video_path: &Path, thumb_dir: &Path, digest_prefix: &st
     }
 }
 
+struct CountingReader<R> {
+    inner: R,
+    count: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 fn read_line_crlf<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<usize> {
     buf.clear();
     reader.read_until(b'\n', buf)
@@ -456,6 +469,13 @@ pub fn extract_warc(
         }
     };
 
+    let total_bytes = fh.metadata().map(|m| m.len()).unwrap_or(0);
+    let bytes_counter = Arc::new(AtomicU64::new(0));
+    let counting_fh = CountingReader {
+        inner: fh,
+        count: bytes_counter.clone(),
+    };
+
     let is_gz = warc_path
         .extension()
         .and_then(|e| e.to_str())
@@ -463,13 +483,25 @@ pub fn extract_warc(
         .unwrap_or(false);
 
     let reader: Box<dyn Read> = if is_gz {
-        Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, fh)))
+        Box::new(MultiGzDecoder::new(BufReader::with_capacity(
+            256 * 1024,
+            counting_fh,
+        )))
     } else {
-        Box::new(BufReader::with_capacity(256 * 1024, fh))
+        Box::new(BufReader::with_capacity(256 * 1024, counting_fh))
     };
 
     let mut br = BufReader::with_capacity(256 * 1024, reader);
-    let mut stats = ExtractStats::default();
+    let mut stats = ExtractStats {
+        total_bytes,
+        ..Default::default()
+    };
+    println!(
+        "[WARC] Opening {} ({:.2} MB) -> {}",
+        warc_path.display(),
+        total_bytes as f64 / (1024.0 * 1024.0),
+        out_dir.display()
+    );
     let mut line_buf = Vec::with_capacity(1024);
     let tmp_path = out_dir.join(".partial");
     let thumb_dir = out_dir.join("_thumbs");
@@ -537,8 +569,20 @@ pub fn extract_warc(
         }
 
         stats.records += 1;
+        stats.bytes_read = bytes_counter.load(Ordering::Relaxed);
         if stats.records % 250 == 0 {
             let _ = tx.send(ExtractEvent::Progress(stats.clone()));
+        }
+        if stats.records % 500 == 0 {
+            println!(
+                "[WARC] {:.1}% | {} records | {} saved | {} dupes | {} skipped ({})",
+                stats.progress_frac() * 100.0,
+                stats.records,
+                stats.saved,
+                stats.dupes,
+                stats.skipped,
+                stats.breakdown()
+            );
         }
 
         if target_uri.is_empty() || content_length == 0 {
@@ -574,6 +618,7 @@ pub fn extract_warc(
             if let Some((body_start, status, ct, chunked)) = parsed {
                 if status != "200" {
                     stats.skipped += 1;
+                    stats.skipped_status += 1;
                     let _ = io::copy(&mut rec_stream, &mut io::sink());
                     continue;
                 }
@@ -582,96 +627,139 @@ pub fn extract_warc(
                 body_prefix.extend_from_slice(&hdr_buf[body_start..]);
             } else {
                 stats.skipped += 1;
+                stats.skipped_status += 1;
                 let _ = io::copy(&mut rec_stream, &mut io::sink());
                 continue;
             }
         }
 
-        // Write body to .partial while hashing
+        // Buffer up to 8 KB in RAM first and classify BEFORE creating .partial on disk!
+        // This prevents Windows Defender from ever seeing risky HTML/JS/EXE payloads.
         let mut combined_reader = io::Cursor::new(body_prefix).chain(&mut rec_stream);
         let mut sha = Sha256::new();
         let mut head = Vec::with_capacity(8192);
         let mut size: u64 = 0;
 
-        let write_ok = if is_chunked {
-            // Decode chunked into tmp_path first, then hash/head
-            if let Ok(f) = File::create(&tmp_path) {
-                let mut bw = BufWriter::new(f);
-                let ok = decode_chunked_into(&mut combined_reader, &mut bw).is_ok();
-                let _ = bw.flush();
-                if ok {
-                    if let Ok(mut rf) = File::open(&tmp_path) {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        loop {
-                            match rf.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if head.len() < 8192 {
-                                        let take = (8192 - head.len()).min(n);
-                                        head.extend_from_slice(&buf[..take]);
-                                    }
-                                    size += n as u64;
-                                    if max_bytes > 0 && size > max_bytes {
-                                        size = u64::MAX;
-                                        break;
-                                    }
-                                    sha.update(&buf[..n]);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        size != u64::MAX
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+        let mut early_skip_junk = false;
+        let mut early_skip_size = false;
+        let mut write_ok = true;
+
+        if is_chunked {
+            // Decode chunked into a small RAM buffer first if <= 16 MB, or stream to .partial after head
+            // For chunked HTTP payloads, decode into RAM up to 8 KB first to pre-classify.
+            let mut decoded_ram = Vec::new();
+            let mut dec_ok = decode_chunked_into(&mut combined_reader, &mut decoded_ram).is_ok();
+            if max_bytes > 0 && (decoded_ram.len() as u64) > max_bytes {
+                dec_ok = false;
+                early_skip_size = true;
+            }
+            if !dec_ok || decoded_ram.is_empty() || (decoded_ram.len() as u64) < config.min_bytes {
+                early_skip_size = true;
+                write_ok = false;
             } else {
-                false
+                let take = decoded_ram.len().min(8192);
+                head.extend_from_slice(&decoded_ram[..take]);
+                let pre_meta = classify(&head, &target_uri, content_type.as_deref());
+                let pre_risky = !pre_meta.flags.is_empty();
+                if pre_risky && config.skip_web_junk && !config.quarantine_risky {
+                    early_skip_junk = true;
+                    write_ok = false;
+                } else {
+                    size = decoded_ram.len() as u64;
+                    sha.update(&decoded_ram);
+                    if let Ok(f) = File::create(&tmp_path) {
+                        let mut bw = BufWriter::new(f);
+                        if bw.write_all(&decoded_ram).is_err() || bw.flush().is_err() {
+                            write_ok = false;
+                        }
+                    } else {
+                        write_ok = false;
+                    }
+                }
             }
         } else {
-            let mut ok = true;
-            if let Ok(f) = File::create(&tmp_path) {
-                let mut bw = BufWriter::new(f);
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    match combined_reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if head.len() < 8192 {
-                                let take = (8192 - head.len()).min(n);
-                                head.extend_from_slice(&buf[..take]);
-                            }
-                            size += n as u64;
-                            if max_bytes > 0 && size > max_bytes {
-                                ok = false;
-                                break;
-                            }
-                            sha.update(&buf[..n]);
-                            if bw.write_all(&buf[..n]).is_err() {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
+            // Read first 8 KB in RAM
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut eof_early = false;
+            while head.len() < 8192 {
+                let want = (8192 - head.len()).min(buf.len());
+                match combined_reader.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        eof_early = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        head.extend_from_slice(&buf[..n]);
+                        size += n as u64;
+                    }
+                    Err(_) => {
+                        write_ok = false;
+                        break;
                     }
                 }
-                let _ = bw.flush();
-            } else {
-                ok = false;
             }
-            ok
-        };
+
+            if !write_ok || head.is_empty() || (eof_early && size < config.min_bytes) {
+                early_skip_size = true;
+                write_ok = false;
+            } else {
+                let pre_meta = classify(&head, &target_uri, content_type.as_deref());
+                let pre_risky = !pre_meta.flags.is_empty();
+                if pre_risky && config.skip_web_junk && !config.quarantine_risky {
+                    early_skip_junk = true;
+                    write_ok = false;
+                } else {
+                    sha.update(&head);
+                    if let Ok(f) = File::create(&tmp_path) {
+                        let mut bw = BufWriter::new(f);
+                        if bw.write_all(&head).is_err() {
+                            write_ok = false;
+                        }
+                        if write_ok && !eof_early {
+                            loop {
+                                match combined_reader.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        size += n as u64;
+                                        if max_bytes > 0 && size > max_bytes {
+                                            early_skip_size = true;
+                                            write_ok = false;
+                                            break;
+                                        }
+                                        sha.update(&buf[..n]);
+                                        if bw.write_all(&buf[..n]).is_err() {
+                                            write_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        write_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if bw.flush().is_err() {
+                            write_ok = false;
+                        }
+                    } else {
+                        write_ok = false;
+                    }
+                }
+            }
+        }
 
         // Drain any remaining bytes of the WARC record
         let _ = io::copy(&mut rec_stream, &mut io::sink());
 
-        if !write_ok || size == 0 || size < config.min_bytes {
+        if early_skip_junk {
             stats.skipped += 1;
+            stats.skipped_junk += 1;
+            continue;
+        }
+        if early_skip_size || !write_ok || size == 0 || size < config.min_bytes {
+            stats.skipped += 1;
+            stats.skipped_size += 1;
             continue;
         }
 
@@ -680,6 +768,7 @@ pub fn extract_warc(
 
         if risky && config.skip_web_junk && !config.quarantine_risky {
             stats.skipped += 1;
+            stats.skipped_junk += 1;
             continue;
         }
 
@@ -692,11 +781,13 @@ pub fn extract_warc(
                         img_dims = Some((w, h));
                         if w < config.min_image_dim || h < config.min_image_dim {
                             stats.skipped += 1;
+                            stats.skipped_dim += 1;
                             continue;
                         }
                         let ratio = (w as f32 / h.max(1) as f32).max(h as f32 / w.max(1) as f32);
                         if ratio > config.max_aspect_ratio {
                             stats.skipped += 1;
+                            stats.skipped_dim += 1;
                             continue;
                         }
                     }
@@ -807,10 +898,22 @@ pub fn extract_warc(
         }
     }
 
+    stats.bytes_read = bytes_counter.load(Ordering::Relaxed);
     let _ = csv_writer.flush();
     if tmp_path.exists() {
         let _ = fs::remove_file(&tmp_path);
     }
+    println!(
+        "[WARC] Finished ({:.1}% read): {} records | {} saved | {} quarantined | {} dupes | {} skipped ({}) | {} errors",
+        stats.progress_frac() * 100.0,
+        stats.records,
+        stats.saved,
+        stats.quarantined,
+        stats.dupes,
+        stats.skipped,
+        stats.breakdown(),
+        stats.errors
+    );
     let _ = tx.send(ExtractEvent::Finished(stats));
 }
 

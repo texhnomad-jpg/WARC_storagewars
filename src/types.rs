@@ -110,12 +110,35 @@ impl Default for ExtractConfig {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractStats {
+    pub bytes_read: u64,
+    pub total_bytes: u64,
     pub records: u64,
     pub saved: u64,
     pub quarantined: u64,
     pub dupes: u64,
     pub skipped: u64,
+    pub skipped_status: u64,
+    pub skipped_junk: u64,
+    pub skipped_size: u64,
+    pub skipped_dim: u64,
     pub errors: u64,
+}
+
+impl ExtractStats {
+    pub fn progress_frac(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.bytes_read as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    pub fn breakdown(&self) -> String {
+        format!(
+            "HTTP!=200: {} | web/risky: {} | size: {} | tiny/banner: {}",
+            self.skipped_status, self.skipped_junk, self.skipped_size, self.skipped_dim
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
