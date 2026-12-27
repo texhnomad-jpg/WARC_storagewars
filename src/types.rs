@@ -92,6 +92,7 @@ pub struct ExtractConfig {
     pub skip_web_junk: bool,
     pub quarantine_risky: bool,
     pub ffmpeg_thumbs: bool,
+    pub trash_warc_with_receipt: bool,
 }
 
 impl Default for ExtractConfig {
@@ -104,6 +105,7 @@ impl Default for ExtractConfig {
             skip_web_junk: true,
             quarantine_risky: false,
             ffmpeg_thumbs: true,
+            trash_warc_with_receipt: false,
         }
     }
 }
@@ -146,5 +148,6 @@ pub enum ExtractEvent {
     Item(LootItem),
     Progress(ExtractStats),
     Finished(ExtractStats),
+    Receipt(String),
     Error(String),
 }

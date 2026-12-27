@@ -14,6 +14,7 @@ use image::{AnimationDecoder, ImageReader, Limits};
 use rand::Rng;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 
+use crate::config::{SfxEvent, SoundBanks};
 use crate::inspect::inspect_peculiarities;
 
 const AUDIO_EXTS: &[&str] = &["wav", "ogg", "mp3", "flac"];
@@ -59,6 +60,11 @@ impl ImageCache {
         self.thumbs.clear();
         self.full.clear();
         self.in_flight.clear();
+    }
+
+    pub fn invalidate(&mut self, path: &Path) {
+        self.thumbs.remove(path);
+        self.full.remove(path);
     }
 
     pub fn poll(&mut self, ctx: &Context) -> Vec<(PathBuf, Vec<String>)> {
@@ -232,8 +238,8 @@ pub struct AudioPlayer {
     music_sink: Option<Sink>,
     pub current_path: Option<PathBuf>,
     sfx_sinks: Vec<Sink>,
-    pub sfx_clips: Vec<SfxClip>,
-    last_sfx_idx: Option<usize>,
+    pub banks: HashMap<SfxEvent, Vec<SfxClip>>,
+    last_idx: HashMap<SfxEvent, usize>,
 }
 
 impl AudioPlayer {
@@ -245,8 +251,8 @@ impl AudioPlayer {
                 music_sink: None,
                 current_path: None,
                 sfx_sinks: Vec::new(),
-                sfx_clips: Vec::new(),
-                last_sfx_idx: None,
+                banks: HashMap::new(),
+                last_idx: HashMap::new(),
             },
             Err(_) => Self {
                 _stream: None,
@@ -254,8 +260,8 @@ impl AudioPlayer {
                 music_sink: None,
                 current_path: None,
                 sfx_sinks: Vec::new(),
-                sfx_clips: Vec::new(),
-                last_sfx_idx: None,
+                banks: HashMap::new(),
+                last_idx: HashMap::new(),
             },
         }
     }
@@ -290,118 +296,56 @@ impl AudioPlayer {
         }
     }
 
-    pub fn load_sfx(&mut self, configured_paths: &[PathBuf]) -> Vec<String> {
-        self.sfx_clips.clear();
-        self.last_sfx_idx = None;
+    pub fn total_sfx_count(&self) -> usize {
+        self.banks.values().map(|v| v.len()).sum()
+    }
+
+    pub fn load_all_sfx(&mut self, sound_banks: &SoundBanks) -> Vec<String> {
+        self.banks.clear();
+        self.last_idx.clear();
         let mut errors = Vec::new();
-        let mut files: Vec<PathBuf> = Vec::new();
-
-        if configured_paths.is_empty() {
-            // Auto-discover conveyor* audio files in CWD or next to exe (like belt.py)
-            let mut search_dirs = Vec::new();
-            if let Ok(cwd) = std::env::current_dir() {
-                search_dirs.push(cwd);
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(parent) = exe.parent() {
-                    search_dirs.push(parent.to_path_buf());
-                }
-            }
-            for dir in search_dirs {
-                let mut found = Vec::new();
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_file() && is_audio_file(&p) {
-                            let name_lower = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if name_lower.starts_with("conveyor") {
-                                found.push(p);
-                            }
-                        }
-                    }
-                }
-                if !found.is_empty() {
-                    found.sort();
-                    files.extend(found);
-                    break;
-                }
-            }
-        } else {
-            for p in configured_paths {
-                if p.is_dir() {
-                    if let Ok(entries) = fs::read_dir(p) {
-                        let mut dir_files: Vec<PathBuf> = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|f| f.is_file() && is_audio_file(f))
-                            .collect();
-                        dir_files.sort();
-                        files.extend(dir_files);
-                    }
-                } else if p.is_file() && is_audio_file(p) {
-                    files.push(p.clone());
-                }
-            }
-        }
-
-        let mut seen = HashSet::new();
-        for path in files {
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            match fs::read(&path) {
-                Ok(raw) => {
-                    let bytes = Arc::new(raw);
-                    // Validate decoding once upfront
-                    if let Err(e) = Decoder::new(Cursor::new(bytes.as_ref().clone())) {
-                        errors.push(format!("{}: {e}", path.display()));
-                        continue;
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.sfx_clips.push(SfxClip { name, path, bytes });
-                }
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
+        for &ev in SfxEvent::ALL {
+            let paths = sound_banks.get(ev);
+            let auto_conveyor = ev == SfxEvent::ConveyorStep && paths.is_empty();
+            let clips = load_clips_from_paths(paths, auto_conveyor, &mut errors);
+            if !clips.is_empty() {
+                self.banks.insert(ev, clips);
             }
         }
         errors
     }
 
-    pub fn play_sfx_random(&mut self, volume: f32) {
-        if self.sfx_clips.is_empty() {
+    pub fn play_event(&mut self, ev: SfxEvent, volume: f32) {
+        let Some(clips) = self.banks.get(&ev) else {
+            return;
+        };
+        if clips.is_empty() {
             return;
         }
-        let len = self.sfx_clips.len();
+        let len = clips.len();
         let idx = if len == 1 {
             0
         } else {
             let mut rng = rand::thread_rng();
             let mut pick = rng.gen_range(0..len);
-            if Some(pick) == self.last_sfx_idx {
+            if self.last_idx.get(&ev).copied() == Some(pick) {
                 pick = (pick + 1 + rng.gen_range(0..(len - 1))) % len;
             }
             pick
         };
-        self.last_sfx_idx = Some(idx);
-        self.play_sfx_index(idx, volume);
+        self.last_idx.insert(ev, idx);
+        self.play_event_index(ev, idx, volume);
     }
 
-    pub fn play_sfx_index(&mut self, idx: usize, volume: f32) {
+    pub fn play_event_index(&mut self, ev: SfxEvent, idx: usize, volume: f32) {
         let Some(handle) = &self.handle else {
             return;
         };
-        let Some(clip) = self.sfx_clips.get(idx) else {
+        let Some(clip) = self.banks.get(&ev).and_then(|v| v.get(idx)) else {
             return;
         };
         self.sfx_sinks.retain(|s| !s.empty());
-        if self.sfx_sinks.len() >= 12 {
-            // Stop oldest overlapping sink if spamming rapidly
+        if self.sfx_sinks.len() >= 16 {
             let oldest = self.sfx_sinks.remove(0);
             oldest.stop();
         }
@@ -414,6 +358,88 @@ impl AudioPlayer {
             }
         }
     }
+}
+
+fn load_clips_from_paths(
+    configured_paths: &[PathBuf],
+    auto_conveyor: bool,
+    errors: &mut Vec<String>,
+) -> Vec<SfxClip> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if auto_conveyor {
+        let mut search_dirs = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            search_dirs.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                search_dirs.push(parent.to_path_buf());
+            }
+        }
+        for dir in search_dirs {
+            let mut found = Vec::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && is_audio_file(&p) {
+                        let name_lower = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if name_lower.starts_with("conveyor") {
+                            found.push(p);
+                        }
+                    }
+                }
+            }
+            if !found.is_empty() {
+                found.sort();
+                files.extend(found);
+                break;
+            }
+        }
+    } else {
+        for p in configured_paths {
+            if p.is_dir() {
+                if let Ok(entries) = fs::read_dir(p) {
+                    let mut dir_files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|f| f.is_file() && is_audio_file(f))
+                        .collect();
+                    dir_files.sort();
+                    files.extend(dir_files);
+                }
+            } else if p.is_file() && is_audio_file(p) {
+                files.push(p.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in files {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(raw) => {
+                let bytes = Arc::new(raw);
+                if let Err(e) = Decoder::new(Cursor::new(bytes.as_ref().clone())) {
+                    errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                out.push(SfxClip { name, path, bytes });
+            }
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    out
 }
 
 fn is_audio_file(p: &Path) -> bool {

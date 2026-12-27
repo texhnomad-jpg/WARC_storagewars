@@ -12,13 +12,13 @@ use eframe::egui::{
     RichText, Sense, Stroke, UiBuilder, Vec2,
 };
 
-use crate::config::{AppConfig, HotkeyAction, ThemeMode};
+use crate::config::{AppConfig, HotkeyAction, SfxEvent, ThemeMode};
 use crate::docview::{preview_document, DocPreview};
 use crate::media::{
     move_to_keepers, restore_from_keepers, AudioPlayer, CachedTex, ImageCache, TrashWorker,
 };
 use crate::types::{Category, ExtractEvent, ExtractStats, ItemMark, LootItem};
-use crate::warc::{extract_warc, scan_existing_folder};
+use crate::warc::{extract_warc, generate_ffmpeg_thumb, scan_existing_folder, thumb_key_for_item};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -144,14 +144,17 @@ pub struct StorageWarsApp {
     images: ImageCache,
     audio_player: AudioPlayer,
     sfx_errors: Vec<String>,
+    selected_sfx_event: SfxEvent,
     trash_worker: TrashWorker,
+    thumb_rx: Option<Receiver<(PathBuf, Option<PathBuf>)>>,
+    thumb_reinit_busy: bool,
 }
 
 impl StorageWarsApp {
     pub fn new(initial_path: Option<PathBuf>) -> Self {
         let app_cfg = AppConfig::load();
         let mut audio_player = AudioPlayer::new();
-        let sfx_errors = audio_player.load_sfx(&app_cfg.sound_paths);
+        let sfx_errors = audio_player.load_all_sfx(&app_cfg.sound_banks);
 
         let mut app = Self {
             work_dir: None,
@@ -195,7 +198,10 @@ impl StorageWarsApp {
             images: ImageCache::new(),
             audio_player,
             sfx_errors,
+            selected_sfx_event: SfxEvent::ConveyorStep,
             trash_worker: TrashWorker::new(),
+            thumb_rx: None,
+            thumb_reinit_busy: false,
         };
 
         if let Some(p) = initial_path {
@@ -460,9 +466,9 @@ impl StorageWarsApp {
         self.belt.iter().filter(|s| s.is_some()).count() + self.remaining.len()
     }
 
-    fn play_conveyor_sfx(&mut self) {
+    fn play_sfx(&mut self, ev: SfxEvent) {
         if !self.app_cfg.sfx_muted {
-            self.audio_player.play_sfx_random(self.app_cfg.sfx_volume);
+            self.audio_player.play_event(ev, self.app_cfg.sfx_volume);
         }
     }
 
@@ -490,7 +496,7 @@ impl StorageWarsApp {
         if !self.has_belt_items() {
             return;
         }
-        self.play_conveyor_sfx();
+        self.play_sfx(SfxEvent::ConveyorStep);
 
         if let Some(Some(out)) = self.belt.pop_front() {
             self.departing_item = Some(out.clone());
@@ -522,7 +528,7 @@ impl StorageWarsApp {
         if !self.has_belt_items() {
             return;
         }
-        self.play_conveyor_sfx();
+        self.play_sfx(SfxEvent::Trash);
         let count = self.layout.slot_count().min(self.belt.len());
         let mut batch = Vec::new();
         for _ in 0..count {
@@ -545,6 +551,7 @@ impl StorageWarsApp {
 
     fn undo_last(&mut self) {
         if let Some(batch) = self.undo_stack.pop_back() {
+            self.play_sfx(SfxEvent::Undo);
             let count = batch.len();
             self.trashed_count = self.trashed_count.saturating_sub(count);
             // Push currently trailing items back to remaining, insert batch at front
@@ -663,6 +670,11 @@ impl StorageWarsApp {
         self.fav_count = fav_cnt;
         self.status_msg = msg;
         if let Some(updated_item) = updated {
+            if updated_item.is_trash_flagged() {
+                self.play_sfx(SfxEvent::Trash);
+            } else {
+                self.play_sfx(SfxEvent::Keep);
+            }
             if let Some(lb) = &mut self.lightbox {
                 if lb.original_path == target_orig {
                     *lb = updated_item;
@@ -720,6 +732,7 @@ impl StorageWarsApp {
         self.fav_count = fav_cnt;
         self.status_msg = msg;
         if let Some(updated_item) = updated {
+            self.play_sfx(SfxEvent::Favorite);
             if let Some(lb) = &mut self.lightbox {
                 if lb.original_path == target_orig {
                     *lb = updated_item;
@@ -771,6 +784,7 @@ impl StorageWarsApp {
 
     fn poll_extractor(&mut self) {
         let mut finished = false;
+        let mut receipt_msg = None;
         if let Some(rx) = &self.extract_rx {
             let mut items = Vec::new();
             while let Ok(ev) = rx.try_recv() {
@@ -780,6 +794,9 @@ impl StorageWarsApp {
                     ExtractEvent::Finished(st) => {
                         self.extract_stats = st;
                         finished = true;
+                    }
+                    ExtractEvent::Receipt(msg) => {
+                        receipt_msg = Some(msg);
                     }
                     ExtractEvent::Error(err) => {
                         self.status_msg = format!("Error: {err}");
@@ -794,14 +811,19 @@ impl StorageWarsApp {
         if finished {
             self.extracting = false;
             self.extract_rx = None;
-            self.status_msg = format!(
-                "Done ({:.1}% read): {} saved, {} dupes, {} skipped ({})",
-                self.extract_stats.progress_frac() * 100.0,
-                self.extract_stats.saved,
-                self.extract_stats.dupes,
-                self.extract_stats.skipped,
-                self.extract_stats.breakdown()
-            );
+            self.play_sfx(SfxEvent::ExtractDone);
+            self.status_msg = if let Some(r) = receipt_msg {
+                r
+            } else {
+                format!(
+                    "Done ({:.1}% read): {} saved, {} dupes, {} skipped ({})",
+                    self.extract_stats.progress_frac() * 100.0,
+                    self.extract_stats.saved,
+                    self.extract_stats.dupes,
+                    self.extract_stats.skipped,
+                    self.extract_stats.breakdown()
+                )
+            };
         }
     }
 
@@ -978,6 +1000,7 @@ impl StorageWarsApp {
         }
         if do_zoom {
             if let Some(item) = self.target_item() {
+                self.play_sfx(SfxEvent::Zoom);
                 self.lightbox = Some(item);
             }
         }
@@ -1048,7 +1071,7 @@ impl StorageWarsApp {
                 {
                     self.active_tab = ActiveTab::Hotkeys;
                 }
-                let sfx_count = self.audio_player.sfx_clips.len();
+                let sfx_count = self.audio_player.total_sfx_count();
                 let sfx_tag = if self.app_cfg.sfx_muted {
                     "🔇 Sounds".to_string()
                 } else {
@@ -1085,6 +1108,9 @@ impl StorageWarsApp {
                     );
                 if trash_btn.clicked() {
                     let flushed = self.flush_undo_buffer();
+                    if flushed > 0 {
+                        self.play_sfx(SfxEvent::Trash);
+                    }
                     self.status_msg = format!("Sent {flushed} skipped item(s) to Recycle Bin.");
                 }
 
@@ -1200,6 +1226,15 @@ impl StorageWarsApp {
                     .checkbox(
                         &mut self.app_cfg.extract.ffmpeg_thumbs,
                         "Generate video thumbnails via FFmpeg",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut self.app_cfg.extract.trash_warc_with_receipt,
+                        "Trash .warc after extraction & write .txt receipt",
+                    )
+                    .on_hover_text(
+                        "When extraction finishes, moves the .warc/.warc.gz to Recycle Bin and creates a matching .txt summary file in the same folder",
                     )
                     .changed();
             });
@@ -1936,10 +1971,10 @@ impl StorageWarsApp {
     }
 
     fn draw_sounds_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Conveyor Belt Sound Effects");
+        ui.heading("Action Sound Effects");
         ui.label(
             RichText::new(
-                "Load external .wav / .ogg / .mp3 / .flac files (or a folder of sounds) to play on every belt step. Uses separate overlapping audio sinks so it layers cleanly with rapid stepping and Audio-tab music playback.",
+                "Assign external .wav / .ogg / .mp3 / .flac files (or folders) to any action. Multiple clips per action are picked at random and overlap cleanly with music.",
             )
             .weak(),
         );
@@ -1950,7 +1985,7 @@ impl StorageWarsApp {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .checkbox(&mut self.app_cfg.sfx_muted, "🔇 Mute Conveyor SFX")
+                .checkbox(&mut self.app_cfg.sfx_muted, "🔇 Mute All SFX")
                 .changed()
             {
                 cfg_changed = true;
@@ -1963,11 +1998,37 @@ impl StorageWarsApp {
             {
                 cfg_changed = true;
             }
-            if ui.button("▶ Test Random Sound").clicked() {
-                self.audio_player.play_sfx_random(self.app_cfg.sfx_volume);
+            if ui.button("▶ Test Selected Action").clicked() {
+                self.audio_player
+                    .play_event(self.selected_sfx_event, self.app_cfg.sfx_volume);
             }
         });
 
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Action:").strong());
+            for &ev in SfxEvent::ALL {
+                let count = self
+                    .audio_player
+                    .banks
+                    .get(&ev)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let label = if count > 0 {
+                    format!("{} ({count})", ev.label())
+                } else {
+                    ev.label().to_string()
+                };
+                if ui
+                    .selectable_label(self.selected_sfx_event == ev, label)
+                    .clicked()
+                {
+                    self.selected_sfx_event = ev;
+                }
+            }
+        });
+
+        let active_ev = self.selected_sfx_event;
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button("➕ Add Sound File(s)...").clicked() {
@@ -1975,9 +2036,10 @@ impl StorageWarsApp {
                     .add_filter("Audio files", &["wav", "ogg", "mp3", "flac"])
                     .pick_files()
                 {
+                    let bank = self.app_cfg.sound_banks.get_mut(active_ev);
                     for f in files {
-                        if !self.app_cfg.sound_paths.contains(&f) {
-                            self.app_cfg.sound_paths.push(f);
+                        if !bank.contains(&f) {
+                            bank.push(f);
                         }
                     }
                     cfg_changed = true;
@@ -1986,8 +2048,9 @@ impl StorageWarsApp {
             }
             if ui.button("📂 Add Sound Folder...").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    if !self.app_cfg.sound_paths.contains(&dir) {
-                        self.app_cfg.sound_paths.push(dir);
+                    let bank = self.app_cfg.sound_banks.get_mut(active_ev);
+                    if !bank.contains(&dir) {
+                        bank.push(dir);
                     }
                     cfg_changed = true;
                     reload_needed = true;
@@ -1996,19 +2059,20 @@ impl StorageWarsApp {
             if ui.button("🔄 Reload Sounds").clicked() {
                 reload_needed = true;
             }
-            if !self.app_cfg.sound_paths.is_empty() && ui.button("🗑 Clear Custom Paths").clicked()
+            if !self.app_cfg.sound_banks.get(active_ev).is_empty()
+                && ui.button("🗑 Clear Action Paths").clicked()
             {
-                self.app_cfg.sound_paths.clear();
+                self.app_cfg.sound_banks.get_mut(active_ev).clear();
                 cfg_changed = true;
                 reload_needed = true;
             }
         });
 
         if reload_needed {
-            self.sfx_errors = self.audio_player.load_sfx(&self.app_cfg.sound_paths);
+            self.sfx_errors = self.audio_player.load_all_sfx(&self.app_cfg.sound_banks);
             self.status_msg = format!(
-                "Loaded {} conveyor sound clip(s).",
-                self.audio_player.sfx_clips.len()
+                "Loaded {} sound clip(s) across all actions.",
+                self.audio_player.total_sfx_count()
             );
         }
         if cfg_changed {
@@ -2023,47 +2087,45 @@ impl StorageWarsApp {
         }
 
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Configured Sound Paths:").strong());
-                if self.app_cfg.sound_paths.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "None set — auto-scanning current folder / exe folder for conveyor* audio files.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+        ui.vertical(|ui| {
+            ui.label(RichText::new(format!("Paths for {}:", active_ev.label())).strong());
+            let paths = self.app_cfg.sound_banks.get(active_ev).clone();
+            if paths.is_empty() {
+                let msg = if active_ev == SfxEvent::ConveyorStep {
+                    "None set — auto-scanning current folder / exe folder for conveyor* audio files."
                 } else {
-                    let mut remove_idx = None;
-                    for (idx, p) in self.app_cfg.sound_paths.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("✖").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                            ui.label(p.display().to_string());
-                        });
-                    }
-                    if let Some(idx) = remove_idx {
-                        self.app_cfg.sound_paths.remove(idx);
-                        self.app_cfg.save();
-                        self.sfx_errors = self.audio_player.load_sfx(&self.app_cfg.sound_paths);
-                    }
+                    "None set — add file(s) or a folder above to enable random SFX for this action."
+                };
+                ui.label(RichText::new(msg).small().weak());
+            } else {
+                let mut remove_idx = None;
+                for (idx, p) in paths.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("✖").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                        ui.label(p.display().to_string());
+                    });
                 }
-            });
+                if let Some(idx) = remove_idx {
+                    self.app_cfg.sound_banks.get_mut(active_ev).remove(idx);
+                    self.app_cfg.save();
+                    self.sfx_errors = self.audio_player.load_all_sfx(&self.app_cfg.sound_banks);
+                }
+            }
         });
 
         ui.separator();
-        ui.label(
-            RichText::new(format!(
-                "Loaded Clips ({}):",
-                self.audio_player.sfx_clips.len()
-            ))
-            .strong(),
-        );
+        let clips = self
+            .audio_player
+            .banks
+            .get(&active_ev)
+            .cloned()
+            .unwrap_or_default();
+        ui.label(RichText::new(format!("Loaded Clips for {} ({}):", active_ev.label(), clips.len())).strong());
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut preview_idx = None;
-            for (idx, clip) in self.audio_player.sfx_clips.iter().enumerate() {
+            for (idx, clip) in clips.iter().enumerate() {
                 ui.horizontal(|ui| {
                     if ui.small_button("▶").clicked() {
                         preview_idx = Some(idx);
@@ -2074,7 +2136,7 @@ impl StorageWarsApp {
             }
             if let Some(idx) = preview_idx {
                 self.audio_player
-                    .play_sfx_index(idx, self.app_cfg.sfx_volume);
+                    .play_event_index(active_ev, idx, self.app_cfg.sfx_volume);
             }
         });
     }
@@ -2095,6 +2157,33 @@ impl StorageWarsApp {
             return;
         }
 
+        if cat == Category::Video {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.thumb_reinit_busy,
+                        egui::Button::new(if self.thumb_reinit_busy {
+                            "⏳ Reinitializing Thumbnails..."
+                        } else {
+                            "🔄 Reinit Thumbnails"
+                        }),
+                    )
+                    .on_hover_text(
+                        "Regenerate missing or broken video thumbnails via FFmpeg (also re-attaches after reloading a folder)",
+                    )
+                    .clicked()
+                {
+                    self.reinit_video_thumbs();
+                }
+                ui.label(
+                    RichText::new(format!("{} video(s)", items.len()))
+                        .small()
+                        .weak(),
+                );
+            });
+            ui.separator();
+        }
+
         let mut keep_req: Option<PathBuf> = None;
         let mut fav_req: Option<PathBuf> = None;
         let mut trash_req: Option<PathBuf> = None;
@@ -2107,14 +2196,63 @@ impl StorageWarsApp {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         if cat == Category::Video {
+                            let (thumb_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(120.0, 68.0), Sense::hover());
+                            let p = ui.painter_at(thumb_rect);
+                            p.rect_filled(
+                                thumb_rect,
+                                CornerRadius::same(4),
+                                Color32::from_rgb(16, 16, 20),
+                            );
                             if let Some(tp) = &item.thumb_path {
-                                if let Some(CachedTex::Ready { textures, .. }) =
-                                    self.images.get_or_load(tp, false)
-                                {
-                                    if let Some((tex, _)) = textures.first() {
-                                        ui.image((tex.id(), Vec2::new(120.0, 68.0)));
+                                match self.images.get_or_load(tp, false) {
+                                    Some(CachedTex::Ready { textures, .. }) => {
+                                        if let Some((tex, _)) = textures.first() {
+                                            let ts = tex.size_vec2();
+                                            let sc = (thumb_rect.width() / ts.x)
+                                                .min(thumb_rect.height() / ts.y);
+                                            let ir = Rect::from_center_size(
+                                                thumb_rect.center(),
+                                                ts * sc,
+                                            );
+                                            p.image(
+                                                tex.id(),
+                                                ir,
+                                                Rect::from_min_max(
+                                                    Pos2::ZERO,
+                                                    Pos2::new(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
+                                    Some(CachedTex::Failed) => {
+                                        p.text(
+                                            thumb_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            "bad thumb",
+                                            egui::FontId::proportional(11.0),
+                                            Color32::from_rgb(200, 100, 100),
+                                        );
+                                    }
+                                    _ => {
+                                        p.text(
+                                            thumb_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            "...",
+                                            egui::FontId::proportional(12.0),
+                                            Color32::GRAY,
+                                        );
                                     }
                                 }
+                            } else {
+                                p.text(
+                                    thumb_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "no thumb",
+                                    egui::FontId::proportional(11.0),
+                                    Color32::DARK_GRAY,
+                                );
                             }
                         }
 
@@ -2262,8 +2400,79 @@ impl StorageWarsApp {
                 self.kept_count = self.kept_count.saturating_sub(1);
             }
             self.trashed_count += 1;
+            self.play_sfx(SfxEvent::Trash);
             self.trash_worker.enqueue(item.active_path().clone());
             self.status_msg = format!("Sent {} to Recycle Bin.", item.name);
+        }
+    }
+
+    fn reinit_video_thumbs(&mut self) {
+        let Some(wd) = self.work_dir.clone() else {
+            return;
+        };
+        if self.thumb_reinit_busy || self.videos.is_empty() {
+            return;
+        }
+        let thumb_dir = wd.join("_thumbs");
+        let jobs: Vec<(PathBuf, PathBuf, String)> = self
+            .videos
+            .iter()
+            .map(|v| {
+                if let Some(tp) = &v.thumb_path {
+                    self.images.invalidate(tp);
+                }
+                (
+                    v.original_path.clone(),
+                    v.active_path().clone(),
+                    thumb_key_for_item(v),
+                )
+            })
+            .collect();
+
+        let (tx, rx) = mpsc::channel();
+        self.thumb_rx = Some(rx);
+        self.thumb_reinit_busy = true;
+        self.status_msg = format!("Regenerating thumbnails for {} video(s)...", jobs.len());
+
+        thread::spawn(move || {
+            for (orig, active, key) in jobs {
+                // Remove old 0-byte or stale thumb if present
+                let candidate = thumb_dir.join(format!("{key}.jpg"));
+                if candidate.exists()
+                    && !candidate.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&candidate);
+                }
+                let res = generate_ffmpeg_thumb(&active, &thumb_dir, &key);
+                if tx.send((orig, res)).is_err() {
+                    break;
+                }
+            }
+            // Sentinel empty path to signal completion
+            let _ = tx.send((PathBuf::new(), None));
+        });
+    }
+
+    fn poll_thumb_jobs(&mut self) {
+        let mut done = false;
+        if let Some(rx) = &self.thumb_rx {
+            while let Ok((orig, thumb)) = rx.try_recv() {
+                if orig.as_os_str().is_empty() {
+                    done = true;
+                    break;
+                }
+                if let Some(tp) = &thumb {
+                    self.images.invalidate(tp);
+                }
+                if let Some(v) = self.videos.iter_mut().find(|v| v.original_path == orig) {
+                    v.thumb_path = thumb;
+                }
+            }
+        }
+        if done {
+            self.thumb_rx = None;
+            self.thumb_reinit_busy = false;
+            self.status_msg = "Video thumbnails reinitialized.".to_string();
         }
     }
 
@@ -2436,6 +2645,7 @@ impl eframe::App for StorageWarsApp {
         }
 
         self.poll_extractor();
+        self.poll_thumb_jobs();
         let discovered_meta = self.images.poll(ctx);
         for (path, meta) in discovered_meta {
             for slot in self.belt.iter_mut() {

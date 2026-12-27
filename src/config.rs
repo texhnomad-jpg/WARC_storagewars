@@ -264,12 +264,86 @@ impl Hotkeys {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SfxEvent {
+    ConveyorStep,
+    Keep,
+    Favorite,
+    Trash,
+    Undo,
+    Zoom,
+    ExtractDone,
+}
+
+impl SfxEvent {
+    pub const ALL: &'static [SfxEvent] = &[
+        SfxEvent::ConveyorStep,
+        SfxEvent::Keep,
+        SfxEvent::Favorite,
+        SfxEvent::Trash,
+        SfxEvent::Undo,
+        SfxEvent::Zoom,
+        SfxEvent::ExtractDone,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SfxEvent::ConveyorStep => "Conveyor Step",
+            SfxEvent::Keep => "Keep / Unkeep",
+            SfxEvent::Favorite => "Favorite ★",
+            SfxEvent::Trash => "Trash / Nuke",
+            SfxEvent::Undo => "Undo",
+            SfxEvent::Zoom => "Lightbox Zoom",
+            SfxEvent::ExtractDone => "WARC Finished",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundBanks {
+    pub conveyor: Vec<PathBuf>,
+    pub keep: Vec<PathBuf>,
+    pub favorite: Vec<PathBuf>,
+    pub trash: Vec<PathBuf>,
+    pub undo: Vec<PathBuf>,
+    pub zoom: Vec<PathBuf>,
+    pub extract_done: Vec<PathBuf>,
+}
+
+impl SoundBanks {
+    pub fn get(&self, ev: SfxEvent) -> &Vec<PathBuf> {
+        match ev {
+            SfxEvent::ConveyorStep => &self.conveyor,
+            SfxEvent::Keep => &self.keep,
+            SfxEvent::Favorite => &self.favorite,
+            SfxEvent::Trash => &self.trash,
+            SfxEvent::Undo => &self.undo,
+            SfxEvent::Zoom => &self.zoom,
+            SfxEvent::ExtractDone => &self.extract_done,
+        }
+    }
+
+    pub fn get_mut(&mut self, ev: SfxEvent) -> &mut Vec<PathBuf> {
+        match ev {
+            SfxEvent::ConveyorStep => &mut self.conveyor,
+            SfxEvent::Keep => &mut self.keep,
+            SfxEvent::Favorite => &mut self.favorite,
+            SfxEvent::Trash => &mut self.trash,
+            SfxEvent::Undo => &mut self.undo,
+            SfxEvent::Zoom => &mut self.zoom,
+            SfxEvent::ExtractDone => &mut self.extract_done,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
     pub hotkeys: Hotkeys,
     pub sound_paths: Vec<PathBuf>,
+    pub sound_banks: SoundBanks,
     pub sfx_volume: f32,
     pub sfx_muted: bool,
     pub reverse_polarity: bool,
@@ -282,6 +356,7 @@ impl Default for AppConfig {
             theme: ThemeMode::PitchBlack,
             hotkeys: Hotkeys::default(),
             sound_paths: Vec::new(),
+            sound_banks: SoundBanks::default(),
             sfx_volume: 0.75,
             sfx_muted: false,
             reverse_polarity: false,
@@ -303,7 +378,11 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                // Migrate legacy sound_paths into sound_banks.conveyor if needed
+                if cfg.sound_banks.conveyor.is_empty() && !cfg.sound_paths.is_empty() {
+                    cfg.sound_banks.conveyor = cfg.sound_paths.clone();
+                }
                 return cfg;
             }
         }

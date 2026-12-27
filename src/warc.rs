@@ -292,33 +292,48 @@ fn peek_zip(path: &Path) -> Option<String> {
     Some(s)
 }
 
-fn generate_ffmpeg_thumb(video_path: &Path, thumb_dir: &Path, digest_prefix: &str) -> Option<PathBuf> {
+pub fn thumb_key_for_item(item: &LootItem) -> String {
+    if item.sha256.len() >= 12 {
+        item.sha256[..12].to_string()
+    } else {
+        let mut h = Sha256::new();
+        h.update(item.original_path.to_string_lossy().as_bytes());
+        let d = hex::encode(h.finalize());
+        d[..12].to_string()
+    }
+}
+
+pub fn generate_ffmpeg_thumb(
+    video_path: &Path,
+    thumb_dir: &Path,
+    digest_prefix: &str,
+) -> Option<PathBuf> {
     fs::create_dir_all(thumb_dir).ok()?;
     let out = thumb_dir.join(format!("{digest_prefix}.jpg"));
-    if out.exists() {
+    if out.exists() && out.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         return Some(out);
     }
-    let status = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            "00:00:01",
-            "-i",
-        ])
-        .arg(video_path)
-        .args(["-frames:v", "1", "-vf", "scale=320:-1"])
-        .arg(&out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    if status.success() && out.exists() {
-        Some(out)
-    } else {
-        None
+
+    for seek in ["00:00:01", "00:00:00"] {
+        let _ = fs::remove_file(&out);
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-ss", seek, "-i"])
+            .arg(video_path)
+            .args(["-frames:v", "1", "-vf", "scale=320:-1"])
+            .arg(&out)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok();
+        if matches!(status, Some(s) if s.success())
+            && out.exists()
+            && out.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        {
+            return Some(out);
+        }
     }
+    let _ = fs::remove_file(&out);
+    None
 }
 
 struct CountingReader<R> {
@@ -507,6 +522,8 @@ pub fn extract_warc(
     let thumb_dir = out_dir.join("_thumbs");
     let max_bytes = config.max_bytes_mb * 1024 * 1024;
     let mut rec_idx: u64 = 0;
+    let mut cat_counts: HashMap<Category, u64> = HashMap::new();
+    let mut host_counts: HashMap<String, u64> = HashMap::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -862,6 +879,8 @@ pub fn extract_warc(
         ]);
 
         if !risky {
+            *cat_counts.entry(meta.category).or_insert(0) += 1;
+            *host_counts.entry(host.clone()).or_insert(0) += 1;
             let archive_peek = if meta.ext == ".zip" {
                 peek_zip(&dest)
             } else {
@@ -914,7 +933,93 @@ pub fn extract_warc(
         stats.breakdown(),
         stats.errors
     );
+
+    if config.trash_warc_with_receipt && !cancel.load(Ordering::Relaxed) {
+        if let Some(msg) = write_receipt_and_trash_warc(
+            warc_path,
+            out_dir,
+            &stats,
+            &cat_counts,
+            &host_counts,
+        ) {
+            println!("[WARC] {msg}");
+            let _ = tx.send(ExtractEvent::Receipt(msg));
+        }
+    }
+
     let _ = tx.send(ExtractEvent::Finished(stats));
+}
+
+fn write_receipt_and_trash_warc(
+    warc_path: &Path,
+    out_dir: &Path,
+    stats: &ExtractStats,
+    cat_counts: &HashMap<Category, u64>,
+    host_counts: &HashMap<String, u64>,
+) -> Option<String> {
+    let fname = warc_path.file_name()?.to_string_lossy().to_string();
+    let stem = fname
+        .strip_suffix(".warc.gz")
+        .or_else(|| fname.strip_suffix(".warc"))
+        .or_else(|| warc_path.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("warc_receipt");
+    let receipt_path = warc_path.parent()?.join(format!("{stem}.txt"));
+
+    let mut top_hosts: Vec<(&String, &u64)> = host_counts.iter().collect();
+    top_hosts.sort_by(|a, b| b.1.cmp(a.1));
+
+    let mut body = String::new();
+    body.push_str(&format!("WARC File: {fname}\n"));
+    body.push_str(&format!(
+        "Archive Size: {:.2} MB\n",
+        stats.total_bytes as f64 / (1024.0 * 1024.0)
+    ));
+    body.push_str(&format!("Extracted To: {}\n", out_dir.display()));
+    body.push_str(&format!(
+        "Read: {:.1}% | Records: {} | Saved: {} | Dupes: {} | Skipped: {} ({}) | Errors: {}\n\n",
+        stats.progress_frac() * 100.0,
+        stats.records,
+        stats.saved,
+        stats.dupes,
+        stats.skipped,
+        stats.breakdown(),
+        stats.errors
+    ));
+    body.push_str("Categories:\n");
+    for cat in [
+        Category::Images,
+        Category::Video,
+        Category::Audio,
+        Category::Documents,
+        Category::Archives,
+        Category::Other,
+    ] {
+        let n = cat_counts.get(&cat).copied().unwrap_or(0);
+        if n > 0 {
+            body.push_str(&format!("  {}: {n}\n", cat.label()));
+        }
+    }
+    if !top_hosts.is_empty() {
+        body.push_str("\nTop Hosts:\n");
+        for (h, n) in top_hosts.into_iter().take(12) {
+            body.push_str(&format!("  {h}: {n}\n"));
+        }
+    }
+    body.push_str("\nNotes:\n- \n");
+
+    match fs::write(&receipt_path, body) {
+        Ok(_) => match trash::delete(warc_path) {
+            Ok(_) => Some(format!(
+                "Trashed {fname} & saved receipt {}",
+                receipt_path.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(e) => Some(format!(
+                "Saved receipt {}, but failed to trash WARC: {e}",
+                receipt_path.display()
+            )),
+        },
+        Err(e) => Some(format!("Failed to write receipt {}: {e}", receipt_path.display())),
+    }
 }
 
 pub fn scan_existing_folder(folder: &Path) -> Vec<LootItem> {
@@ -982,7 +1087,7 @@ pub fn scan_existing_folder(folder: &Path) -> Vec<LootItem> {
                     .to_string()
             };
             let archive_peek = if ext == ".zip" { peek_zip(&p) } else { None };
-            out.push(LootItem {
+            let mut item = LootItem {
                 name: p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -1002,7 +1107,17 @@ pub fn scan_existing_folder(folder: &Path) -> Vec<LootItem> {
                 thumb_path: None,
                 risky_flags: Vec::new(),
                 peculiarities: Vec::new(),
-            });
+            };
+            if cat == Category::Video {
+                let key = thumb_key_for_item(&item);
+                let candidate = folder.join("_thumbs").join(format!("{key}.jpg"));
+                if candidate.exists()
+                    && candidate.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                {
+                    item.thumb_path = Some(candidate);
+                }
+            }
+            out.push(item);
         }
     }
     out

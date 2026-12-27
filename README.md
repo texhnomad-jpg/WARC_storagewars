@@ -4,7 +4,7 @@ A fast, safe, all-in-one Rust desktop app for playing **Storage Wars** with `arc
 
 Combines defensive extraction of WARC files with an upgraded GPU-accelerated conveyor-belt & grid triage UI, plus live streaming extraction, undoable Recycle Bin, audio/video/archive previews, and FFmpeg video thumbnails.
 
-<img width="1375" height="934" alt="image" src="https://github.com/user-attachments/assets/9b65a522-4bdd-4e29-a724-6d1ac07ca3fb" />
+<img width="1439" height="891" alt="image" src="https://github.com/user-attachments/assets/065e40bd-7d20-4aaa-9ab5-e812deaac03f" />
 
 
 ## Build & Run
@@ -30,7 +30,8 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
   - **Dimension & banner filtering**: fast header-only image dimension check skips `< 96x96` tracking pixels/icons and extreme spacer banners.
   - **Cross-WARC dedupe & resume**: reads/appends `manifest.csv` by SHA-256.
   - **Safe `.zip` peeking**: reads central directory only (never extracts) and warns if risky extensions are inside.
-  - **FFmpeg video thumbnails**: generates `_thumbs/*.jpg` frames when `ffmpeg` is on `PATH`.
+  - **FFmpeg video thumbnails**: generates `_thumbs/*.jpg` frames when `ffmpeg` is on `PATH` (with `00:00:00` fallback for short/weird MKV/FLV/MP4s), reattaches them on folder reload, and includes a **🔄 Reinit Thumbnails** button.
+  - **Auto-trash WARC + `.txt` receipt** (optional in `⚙ Filter`): once extraction completes, sends the `.warc`/`.warc.gz` to the Recycle Bin and writes a matching `<filename>.txt` summary receipt in the same folder.
 - **Comfy Triage UI** (`src/app.rs` + `src/media.rs`):
   - **Live results**: start browsing images while the WARC is still extracting.
   - **Layouts & smooth belt animation**: `1` Belt (5 slots), `2` 3×3 Grid, `3` 5×5 Grid, `G` cycle.
@@ -38,7 +39,7 @@ After compiling, you can grab `target\release\storagewars-rs.exe` and drag-and-d
   - **Reverse Polarity (`🔄 Keep Default`)**: flip the workflow for normal folders—keep everything by default when stepping, and use Click / `Down` to flag bad files for deletion instead.
   - **Metadata & Peculiarities Alerts (`ℹ META` / `⚠ META`)**: automatically spots EXIF/GPS/XMP, PNG `tEXt`/`iTXt` chunks, GIF comments, format mismatches, and trailing/appended archives (like hidden ZIPs after JPEG EOI / PNG IEND). Filter by `exif`, `gps`, `trailing`, `zip`, etc. in the search box!
   - **Hotkeys tab (`⌨ Hotkeys`)**: lists every shortcut and lets you rebind any key (saved in `storagewars_config.json`).
-  - **Conveyor SFX (`🔊 Sounds`)**: load custom `.wav`/`.ogg`/`.mp3`/`.flac` files or folders (or drop `conveyor*` files next to the exe); plays on a separate overlapping `rodio` sink pool so rapid steps and Audio-tab music layer cleanly.
+  - **Action SFX (`🔊 Sounds`)**: assign external `.wav`/`.ogg`/`.mp3`/`.flac` files or folders to **Conveyor Step**, **Keep**, **Favorite ★**, **Trash / Nuke**, **Undo**, **Lightbox Zoom**, and **WARC Finished**—picks a random non-repeating clip per action and overlaps cleanly with Audio-tab music.
   - **Pitch Black dark mode**: low-glare OLED/night palette by default (toggle `🌙 Pitch Black` / `🌑 Dark` / `☀ Light`).
   - **Page Nuke (`Enter`)**: in 3×3 or 5×5 grid mode, keeps marked items and sends the rest of the page to the undo buffer.
   - **32-step Undo + Instant `Send to Trash` button**: trashed items sit in a deferred buffer before hitting the Recycle Bin (`Z` / `Left` rescues them), or click **`🗑 Send to Trash (N)`** in the top bar anytime to flush progress immediately.
